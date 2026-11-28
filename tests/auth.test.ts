@@ -1,0 +1,214 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuthRoleType, PrismaClient } from '@prisma/client';
+import { AuthService, normalizeIndianPhone } from '../src/modules/auth/auth.service';
+import { env } from '../src/config/env';
+
+// Ensure dev fallback is enabled for offline OTP test capture without external Fast2SMS call
+vi.mock('../src/integrations/fast2sms.service', () => ({
+  sendOtpViaFast2SMS: vi.fn(async () => ({ delivered: true, provider: 'dev_fallback' })),
+}));
+
+function createAuthMockPrisma() {
+  const users = new Map<string, Record<string, unknown>>();
+  const otps: Array<Record<string, unknown>> = [];
+  const sessions = new Map<string, Record<string, unknown>>();
+  const refreshTokens = new Map<string, Record<string, unknown>>();
+  const auditLogs: Array<Record<string, unknown>> = [];
+
+  const mock = {
+    user: {
+      findUnique: async ({ where }: { where: { phone?: string; id?: string } }) => {
+        for (const u of users.values()) {
+          if ((where.phone && u.phone === where.phone) || (where.id && u.id === where.id)) return u;
+        }
+        return null;
+      },
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const id = `usr-${users.size + 1}`;
+        const user = {
+          id,
+          countryCode: data.countryCode,
+          phone: data.phone,
+          isActive: true,
+          deletedAt: null,
+          profile: { fullName: 'Test Rider' },
+          userRoles: [{ role: { code: AuthRoleType.RIDER }, garageBranchId: null, showroomBranchId: null }],
+          riderProfile: { id: `rp-${users.size + 1}` },
+          showroomManagers: [],
+          showroomSupervisor: null,
+        };
+        users.set(id, user);
+        return user;
+      },
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+        const u = users.get(where.id)!;
+        Object.assign(u, data);
+        return u;
+      },
+    },
+    role: {
+      findUniqueOrThrow: async ({ where }: { where: { code: AuthRoleType } }) => ({
+        id: `role-${where.code}`,
+        code: where.code,
+      }),
+    },
+    otpVerification: {
+      findFirst: async ({ where }: { where: { countryCode: string; phone: string; usedAt?: null; createdAt?: { gte: Date } } }) => {
+        return [...otps]
+          .reverse()
+          .find(
+            (o) =>
+              o.countryCode === where.countryCode &&
+              o.phone === where.phone &&
+              (where.usedAt === undefined || o.usedAt === null) &&
+              (!where.createdAt?.gte || (o.createdAt as Date) >= where.createdAt.gte)
+          ) || null;
+      },
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const rec = {
+          id: `otp-${otps.length + 1}`,
+          ...data,
+          attempts: 0,
+          usedAt: null,
+          createdAt: new Date(),
+        };
+        otps.push(rec);
+        return rec;
+      },
+      update: async ({ where, data }: { where: { id: string }; data: { attempts?: { increment: number } } }) => {
+        const rec = otps.find((o) => o.id === where.id)!;
+        if (data.attempts?.increment) rec.attempts = Number(rec.attempts) + data.attempts.increment;
+        return rec;
+      },
+      updateMany: async ({ where, data }: { where: { id: string; usedAt: null }; data: { usedAt: Date } }) => {
+        const rec = otps.find((o) => o.id === where.id && o.usedAt === null);
+        if (!rec) return { count: 0 };
+        rec.usedAt = data.usedAt;
+        return { count: 1 };
+      },
+    },
+    session: {
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const s = { id: `sess-${sessions.size + 1}`, ...data, revokedAt: null, createdAt: new Date() };
+        sessions.set(s.id, s);
+        return s;
+      },
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+        const s = sessions.get(where.id)!;
+        Object.assign(s, data);
+        return s;
+      },
+      updateMany: async ({ where, data }: { where: { id: string; userId: string }; data: Record<string, unknown> }) => {
+        let count = 0;
+        for (const s of sessions.values()) {
+          if (s.id === where.id && s.userId === where.userId) {
+            Object.assign(s, data);
+            count += 1;
+          }
+        }
+        return { count };
+      },
+    },
+    refreshToken: {
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const rt = { id: `rt-${refreshTokens.size + 1}`, ...data, usedAt: null, revokedAt: null };
+        refreshTokens.set(String(data.tokenHash), rt);
+        return rt;
+      },
+      findUnique: async ({ where }: { where: { tokenHash: string } }) => {
+        const rt = refreshTokens.get(where.tokenHash);
+        if (!rt) return null;
+        return {
+          ...rt,
+          session: sessions.get(String(rt.sessionId)),
+          user: users.get(String(rt.userId)),
+        };
+      },
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+        for (const rt of refreshTokens.values()) {
+          if (rt.id === where.id) Object.assign(rt, data);
+        }
+      },
+      updateMany: async ({ where, data }: { where: { tokenFamilyId?: string; sessionId?: string }; data: Record<string, unknown> }) => {
+        let count = 0;
+        for (const rt of refreshTokens.values()) {
+          if (
+            (where.tokenFamilyId && rt.tokenFamilyId === where.tokenFamilyId) ||
+            (where.sessionId && rt.sessionId === where.sessionId)
+          ) {
+            Object.assign(rt, data);
+            count += 1;
+          }
+        }
+        return { count };
+      },
+    },
+    auditLog: {
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        auditLogs.push(data);
+        return data;
+      },
+    },
+    $transaction: async <T>(arg: ((tx: unknown) => Promise<T>) | Array<Promise<T>>) => {
+      if (typeof arg === 'function') return arg(mock);
+      return Promise.all(arg);
+    },
+    _otps: otps,
+  };
+
+  return mock as unknown as PrismaClient & { _otps: Array<Record<string, unknown>> };
+}
+
+describe('AuthService & Indian Phone Normalization', () => {
+  beforeEach(() => {
+    env.OTP_DEV_FALLBACK_ENABLED = true;
+  });
+
+  it('normalizes +91 10-digit numbers and rejects invalid phone lengths', () => {
+    expect(normalizeIndianPhone('+91', '919121088220')).toEqual({
+      cc: '+91',
+      local: '9121088220',
+      full: '+919121088220',
+    });
+    expect(() => normalizeIndianPhone('+91', '123')).toThrow();
+  });
+
+  it('hashes OTPs, enforces resend cooldown, rotates refresh tokens, and revokes on token reuse', async () => {
+    const prisma = createAuthMockPrisma();
+    const auth = new AuthService(prisma);
+
+    const req1 = await auth.requestOtp({ countryCode: '+91', phone: '9121088220' });
+    expect(req1.sent).toBe(true);
+    expect(req1.devOtpHint).toMatch(/^\d{6}$/);
+    expect(prisma._otps[0].otpHash).not.toEqual(req1.devOtpHint);
+
+    // Cooldown rejection
+    await expect(auth.requestOtp({ countryCode: '+91', phone: '9121088220' })).rejects.toThrow(/wait/i);
+
+    // Wrong OTP attempt
+    await expect(
+      auth.verifyOtp({ countryCode: '+91', phone: '9121088220', otp: '000000' })
+    ).rejects.toThrow(/Invalid OTP/i);
+
+    // Valid OTP consumes challenge and returns JWT + refresh token
+    const verified = await auth.verifyOtp({
+      countryCode: '+91',
+      phone: '9121088220',
+      otp: req1.devOtpHint!,
+      fullName: 'Ananya Reddy',
+    });
+    expect(verified.accessToken).toBeTruthy();
+    expect(verified.refreshToken).toBeTruthy();
+    expect(verified.user.role).toBe('RIDER');
+
+    // Refresh rotation
+    const rotated = await auth.refreshSession(verified.refreshToken);
+    expect(rotated.refreshToken).not.toEqual(verified.refreshToken);
+
+    // Replay of already-used refresh token triggers reuse detection & revokes session
+    await expect(auth.refreshSession(verified.refreshToken)).rejects.toThrow(/compromised|expired/i);
+
+    // Subsequent attempt with rotated token is ALSO rejected because family was revoked
+    await expect(auth.refreshSession(rotated.refreshToken)).rejects.toThrow(/compromised|expired/i);
+  });
+});

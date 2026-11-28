@@ -1,0 +1,132 @@
+import { PrismaClient } from '@prisma/client';
+import { Router } from 'express';
+import { z } from 'zod';
+import { asyncHandler } from '../../common/errors';
+import { validateRequest } from '../../common/validate';
+import { haversineDistanceKm } from '../sos/pricing.service';
+
+const DiscoveryQuerySchema = z.object({
+  lat: z.coerce.number().min(-90).max(90).default(17.4486),
+  lng: z.coerce.number().min(-180).max(180).default(78.3908),
+  radiusKm: z.coerce.number().min(1).max(50).default(50),
+  brand: z.string().max(60).optional(),
+  type: z
+    .string()
+    .optional()
+    .default('all')
+    .transform((v) => v.toLowerCase())
+    .pipe(z.enum(['all', 'garage', 'showroom'])),
+  service: z.string().max(80).optional(),
+});
+
+export function createDiscoveryRouter(prisma: PrismaClient): Router {
+  const router = Router();
+
+  router.get(
+    '/outlets',
+    validateRequest({ query: DiscoveryQuerySchema }),
+    asyncHandler(async (req, res) => {
+      const q = req.query as unknown as z.infer<typeof DiscoveryQuerySchema>;
+
+      const [garages, showrooms] = await Promise.all([
+        q.type === 'showroom'
+          ? []
+          : prisma.garageBranch.findMany({
+              where: { deletedAt: null, isVerified: true, verificationStatus: 'APPROVED' },
+              include: {
+                services: true,
+                brandCompatibility: { include: { brand: true } },
+              },
+            }),
+        q.type === 'garage'
+          ? []
+          : prisma.showroomBranch.findMany({
+              where: { deletedAt: null, isVerified: true, verificationStatus: 'APPROVED' },
+              include: {
+                showroom: { include: { brand: true } },
+                services: true,
+              },
+            }),
+      ]);
+
+      const brandLower = q.brand?.trim().toLowerCase();
+      const serviceLower = q.service?.trim().toLowerCase();
+
+      const normalizedGarages = garages
+        .map((g) => {
+          const distanceKm = haversineDistanceKm(q.lat, q.lng, g.lat, g.lng);
+          const supportedBrands = g.brandCompatibility.map((b) => b.brand.name);
+          const brandMatch = !brandLower || supportedBrands.some((b) => b.toLowerCase() === brandLower);
+          const serviceMatch =
+            !serviceLower || g.services.some((s) => s.name.toLowerCase().includes(serviceLower));
+          return {
+            id: g.id,
+            type: 'garage' as const,
+            name: g.name,
+            brand: 'All Brands',
+            supportedBrands,
+            area: g.area,
+            address: g.address,
+            phone: g.phone,
+            lat: g.lat,
+            lng: g.lng,
+            distanceKm,
+            ratingAvg: g.ratingAvg,
+            reviewCount: g.reviewCount,
+            sosEnabled: g.sosEnabled,
+            isCallOnly: g.isCallOnly,
+            brandMatch,
+            serviceMatch,
+            priorityScore: (brandMatch ? 20 : 0) - distanceKm,
+          };
+        })
+        .filter((g) => g.distanceKm <= q.radiusKm && g.serviceMatch);
+
+      const normalizedShowrooms = showrooms
+        .map((s) => {
+          const distanceKm = haversineDistanceKm(q.lat, q.lng, s.lat, s.lng);
+          const brandName = s.showroom.brand.name;
+          const brandMatch = Boolean(brandLower && brandName.toLowerCase() === brandLower);
+          const serviceMatch =
+            !serviceLower || s.services.some((sv) => sv.name.toLowerCase().includes(serviceLower));
+          return {
+            id: s.id,
+            type: 'showroom' as const,
+            name: s.name,
+            brand: brandName,
+            supportedBrands: [brandName],
+            area: s.area,
+            address: s.address,
+            phone: s.phone,
+            lat: s.lat,
+            lng: s.lng,
+            distanceKm,
+            ratingAvg: s.ratingAvg,
+            reviewCount: s.reviewCount,
+            sosEnabled: false,
+            isCallOnly: s.isCallOnly,
+            brandMatch,
+            serviceMatch,
+            // Brand-specific showroom priority boost
+            priorityScore: (brandMatch ? 100 : 0) - distanceKm,
+          };
+        })
+        .filter((s) => s.distanceKm <= q.radiusKm && s.serviceMatch);
+
+      const results = [...normalizedShowrooms, ...normalizedGarages].sort(
+        (a, b) => b.priorityScore - a.priorityScore
+      );
+
+      res.json({
+        success: true,
+        data: {
+          radiusKm: q.radiusKm,
+          count: results.length,
+          outlets: results,
+        },
+      });
+    })
+  );
+
+  return router;
+}
