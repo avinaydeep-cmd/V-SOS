@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PrismaClient } from '@prisma/client';
 import { createBackendApp } from '../src/app';
 import { ApiRole, signAccessToken } from '../src/common/auth.middleware';
@@ -85,5 +85,31 @@ describe('Strict RBAC & Branch Scope Isolation across all 5 Roles', () => {
       .send({ supervisorId: '33333333-3333-4333-8333-333333333333' });
     expect(crossBranchAssign.status).toBe(403);
     expect(crossBranchAssign.body.error.code).toBe('FORBIDDEN_BRANCH');
+  });
+
+  it('rejects assigning an inactive supervisor to a showroom booking', async () => {
+    const update = vi.fn();
+    const app = createBackendApp({
+      serviceBooking: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'bk-1',
+          showroomBranchId: '22222222-2222-4222-8222-222222222222',
+        }),
+        update,
+      },
+      showroomSupervisor: { findFirst: vi.fn().mockResolvedValue(null) },
+    } as unknown as PrismaClient);
+    const managerTok = tokenFor('MANAGER', {
+      showroomBranchIds: ['22222222-2222-4222-8222-222222222222'],
+    });
+
+    const response = await request(app)
+      .patch('/api/v1/bookings/bk-1/assign-supervisor')
+      .set('Authorization', `Bearer ${managerTok}`)
+      .send({ supervisorId: '33333333-3333-4333-8333-333333333333' });
+
+    expect(response.status).toBe(409);
+    expect(response.body.error.code).toBe('SUPERVISOR_NOT_AVAILABLE');
+    expect(update).not.toHaveBeenCalled();
   });
 });

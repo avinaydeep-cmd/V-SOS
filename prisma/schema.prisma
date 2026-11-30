@@ -351,17 +351,17 @@ model RiderProfile {
 }
 
 model RiderAddress {
-  id         String                               @id @default(uuid()) @db.Uuid
-  riderId    String                               @map("rider_id") @db.Uuid
-  label      String                               @default("Current")
-  area       String
-  fullText   String                               @map("full_text")
-  lat        Float
-  lng        Float
-  location   Unsupported("geography(Point, 4326)")?
-  isDefault  Boolean                              @default(false) @map("is_default")
-  createdAt  DateTime                             @default(now()) @map("created_at")
-  updatedAt  DateTime                             @updatedAt @map("updated_at")
+  id        String                                 @id @default(uuid()) @db.Uuid
+  riderId   String                                 @map("rider_id") @db.Uuid
+  label     String                                 @default("Current")
+  area      String
+  fullText  String                                 @map("full_text")
+  lat       Float
+  lng       Float
+  location  Unsupported("geography(Point, 4326)")?
+  isDefault Boolean                                @default(false) @map("is_default")
+  createdAt DateTime                               @default(now()) @map("created_at")
+  updatedAt DateTime                               @updatedAt @map("updated_at")
 
   rider RiderProfile @relation(fields: [riderId], references: [id], onDelete: Cascade)
 
@@ -433,13 +433,13 @@ model Vehicle {
 }
 
 model VehicleDocument {
-  id         String   @id @default(uuid()) @db.Uuid
-  vehicleId  String   @map("vehicle_id") @db.Uuid
-  docType    String   @map("doc_type")
-  r2ObjectKey String  @map("r2_object_key")
-  mimeType   String   @map("mime_type")
-  sizeBytes  Int      @map("size_bytes")
-  createdAt  DateTime @default(now()) @map("created_at")
+  id          String   @id @default(uuid()) @db.Uuid
+  vehicleId   String   @map("vehicle_id") @db.Uuid
+  docType     String   @map("doc_type")
+  r2ObjectKey String   @map("r2_object_key")
+  mimeType    String   @map("mime_type")
+  sizeBytes   Int      @map("size_bytes")
+  createdAt   DateTime @default(now()) @map("created_at")
 
   vehicle Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
 
@@ -474,7 +474,7 @@ model VehicleServiceHistory {
   odometerKm      Int      @map("odometer_km")
   invoiceCode     String   @map("invoice_code")
   technicianNotes String?  @map("technician_notes")
-  source          String   // SOS | BOOKING | WALK_IN
+  source          String // SOS | BOOKING | WALK_IN
   serviceDate     DateTime @default(now()) @map("service_date")
   createdAt       DateTime @default(now()) @map("created_at")
 
@@ -507,8 +507,8 @@ model Garage {
 }
 
 model GarageBranch {
-  id                 String                               @id @default(uuid()) @db.Uuid
-  garageId           String                               @map("garage_id") @db.Uuid
+  id                 String                                 @id @default(uuid()) @db.Uuid
+  garageId           String                                 @map("garage_id") @db.Uuid
   name               String
   area               String
   address            String
@@ -516,16 +516,16 @@ model GarageBranch {
   lat                Float
   lng                Float
   location           Unsupported("geography(Point, 4326)")?
-  sosEnabled         Boolean                              @default(false) @map("sos_enabled")
-  isVerified         Boolean                              @default(false) @map("is_verified")
-  verificationStatus VerificationStatus                   @default(PENDING) @map("verification_status")
-  temporaryPause     Boolean                              @default(false) @map("temporary_pause")
-  isCallOnly         Boolean                              @default(false) @map("is_call_only")
-  ratingAvg          Float                                @default(4.5) @map("rating_avg")
-  reviewCount        Int                                  @default(0) @map("review_count")
-  createdAt          DateTime                             @default(now()) @map("created_at")
-  updatedAt          DateTime                             @updatedAt @map("updated_at")
-  deletedAt          DateTime?                            @map("deleted_at")
+  sosEnabled         Boolean                                @default(false) @map("sos_enabled")
+  isVerified         Boolean                                @default(false) @map("is_verified")
+  verificationStatus VerificationStatus                     @default(PENDING) @map("verification_status")
+  temporaryPause     Boolean                                @default(false) @map("temporary_pause")
+  isCallOnly         Boolean                                @default(false) @map("is_call_only")
+  ratingAvg          Float                                  @default(4.5) @map("rating_avg")
+  reviewCount        Int                                    @default(0) @map("review_count")
+  createdAt          DateTime                               @default(now()) @map("created_at")
+  updatedAt          DateTime                               @updatedAt @map("updated_at")
+  deletedAt          DateTime?                              @map("deleted_at")
 
   garage             Garage                     @relation(fields: [garageId], references: [id], onDelete: Cascade)
   documents          GarageDocument[]
@@ -616,10 +616,11 @@ model GarageHoliday {
 }
 
 model GarageCapacity {
-  id             String @id @default(uuid()) @db.Uuid
-  garageBranchId String @map("garage_branch_id") @db.Uuid
-  slotsPerWindow Int    @default(2) @map("slots_per_window")
-  sosMaxActive   Int    @default(2) @map("sos_max_active")
+  id               String @id @default(uuid()) @db.Uuid
+  garageBranchId   String @map("garage_branch_id") @db.Uuid
+  slotsPerWindow   Int    @default(2) @map("slots_per_window")
+  slotIntervalMins Int    @default(90) @map("slot_interval_mins")
+  sosMaxActive     Int    @default(2) @map("sos_max_active")
 
   garageBranch GarageBranch @relation(fields: [garageBranchId], references: [id], onDelete: Cascade)
 
@@ -696,8 +697,8 @@ model Showroom {
 }
 
 model ShowroomBranch {
-  id                 String                               @id @default(uuid()) @db.Uuid
-  showroomId         String                               @map("showroom_id") @db.Uuid
+  id                 String                                 @id @default(uuid()) @db.Uuid
+  showroomId         String                                 @map("showroom_id") @db.Uuid
   name               String
   area               String
   address            String
@@ -705,14 +706,14 @@ model ShowroomBranch {
   lat                Float
   lng                Float
   location           Unsupported("geography(Point, 4326)")?
-  isVerified         Boolean                              @default(false) @map("is_verified")
-  verificationStatus VerificationStatus                   @default(PENDING) @map("verification_status")
-  isCallOnly         Boolean                              @default(false) @map("is_call_only")
-  ratingAvg          Float                                @default(4.7) @map("rating_avg")
-  reviewCount        Int                                  @default(0) @map("review_count")
-  createdAt          DateTime                             @default(now()) @map("created_at")
-  updatedAt          DateTime                             @updatedAt @map("updated_at")
-  deletedAt          DateTime?                            @map("deleted_at")
+  isVerified         Boolean                                @default(false) @map("is_verified")
+  verificationStatus VerificationStatus                     @default(PENDING) @map("verification_status")
+  isCallOnly         Boolean                                @default(false) @map("is_call_only")
+  ratingAvg          Float                                  @default(4.7) @map("rating_avg")
+  reviewCount        Int                                    @default(0) @map("review_count")
+  createdAt          DateTime                               @default(now()) @map("created_at")
+  updatedAt          DateTime                               @updatedAt @map("updated_at")
+  deletedAt          DateTime?                              @map("deleted_at")
 
   showroom      Showroom              @relation(fields: [showroomId], references: [id], onDelete: Cascade)
   managers      ShowroomManager[]
@@ -818,6 +819,7 @@ model ShowroomCapacity {
   id               String @id @default(uuid()) @db.Uuid
   showroomBranchId String @unique @map("showroom_branch_id") @db.Uuid
   slotsPerWindow   Int    @default(3) @map("slots_per_window")
+  slotIntervalMins Int    @default(90) @map("slot_interval_mins")
   bayCount         Int    @default(4) @map("bay_count")
 
   showroomBranch ShowroomBranch @relation(fields: [showroomBranchId], references: [id], onDelete: Cascade)
@@ -830,31 +832,31 @@ model ShowroomCapacity {
 // ============================================================================
 
 model SosRequest {
-  id                  String                               @id @default(uuid()) @db.Uuid
-  code                String                               @unique
-  riderId             String                               @map("rider_id") @db.Uuid
-  vehicleId           String                               @map("vehicle_id") @db.Uuid
-  area                String
-  address             String
-  lat                 Float
-  lng                 Float
-  pickupLocation      Unsupported("geography(Point, 4326)")? @map("pickup_location")
-  gpsAccuracyMeters   Int                                  @default(15) @map("gps_accuracy_meters")
-  issueSummary        String                               @map("issue_summary")
-  status              SosStatus                            @default(SEARCHING)
-  currentGarageId     String?                              @map("current_garage_id") @db.Uuid
-  attemptNumber       Int                                  @default(0) @map("attempt_number")
-  offerExpiresAt      DateTime?                            @map("offer_expires_at")
-  garageDistanceKm    Float                                @default(0) @map("garage_distance_km")
-  etaMinutes          Int                                  @default(0) @map("eta_minutes")
-  bikeSosFeeInr       Int                                  @default(50) @map("bike_sos_fee_inr")
-  garageBaseFeeInr    Int                                  @default(250) @map("garage_base_fee_inr")
-  extraKmFeeInr       Int                                  @default(0) @map("extra_km_fee_inr")
-  totalGarageFeeInr   Int                                  @default(0) @map("total_garage_fee_inr")
-  bikeSosFeePaid      Boolean                              @default(false) @map("bike_sos_fee_paid")
-  idempotencyKey      String                               @unique @map("idempotency_key")
-  createdAt           DateTime                             @default(now()) @map("created_at")
-  updatedAt           DateTime                             @updatedAt @map("updated_at")
+  id                String                                 @id @default(uuid()) @db.Uuid
+  code              String                                 @unique
+  riderId           String                                 @map("rider_id") @db.Uuid
+  vehicleId         String                                 @map("vehicle_id") @db.Uuid
+  area              String
+  address           String
+  lat               Float
+  lng               Float
+  pickupLocation    Unsupported("geography(Point, 4326)")? @map("pickup_location")
+  gpsAccuracyMeters Int                                    @default(15) @map("gps_accuracy_meters")
+  issueSummary      String                                 @map("issue_summary")
+  status            SosStatus                              @default(SEARCHING)
+  currentGarageId   String?                                @map("current_garage_id") @db.Uuid
+  attemptNumber     Int                                    @default(0) @map("attempt_number")
+  offerExpiresAt    DateTime?                              @map("offer_expires_at")
+  garageDistanceKm  Float                                  @default(0) @map("garage_distance_km")
+  etaMinutes        Int                                    @default(0) @map("eta_minutes")
+  bikeSosFeeInr     Int                                    @default(50) @map("bike_sos_fee_inr")
+  garageBaseFeeInr  Int                                    @default(250) @map("garage_base_fee_inr")
+  extraKmFeeInr     Int                                    @default(0) @map("extra_km_fee_inr")
+  totalGarageFeeInr Int                                    @default(0) @map("total_garage_fee_inr")
+  bikeSosFeePaid    Boolean                                @default(false) @map("bike_sos_fee_paid")
+  idempotencyKey    String                                 @unique @map("idempotency_key")
+  createdAt         DateTime                               @default(now()) @map("created_at")
+  updatedAt         DateTime                               @updatedAt @map("updated_at")
 
   rider            RiderProfile         @relation(fields: [riderId], references: [id])
   vehicle          Vehicle              @relation(fields: [vehicleId], references: [id])
@@ -892,11 +894,11 @@ model SosDispatchAttempt {
 }
 
 model SosDispatchQueue {
-  id                   String   @id @default(uuid()) @db.Uuid
-  sosRequestId         String   @unique @map("sos_request_id") @db.Uuid
-  orderedGarageIds     String[] @map("ordered_garage_ids")
-  currentIndex         Int      @default(0) @map("current_index")
-  updatedAt            DateTime @updatedAt @map("updated_at")
+  id               String   @id @default(uuid()) @db.Uuid
+  sosRequestId     String   @unique @map("sos_request_id") @db.Uuid
+  orderedGarageIds String[] @map("ordered_garage_ids")
+  currentIndex     Int      @default(0) @map("current_index")
+  updatedAt        DateTime @updatedAt @map("updated_at")
 
   sosRequest SosRequest @relation(fields: [sosRequestId], references: [id], onDelete: Cascade)
 
@@ -984,13 +986,13 @@ model SosRefund {
 // ============================================================================
 
 model BookingCapacity {
-  id               String   @id @default(uuid()) @db.Uuid
-  outletType       String   @map("outlet_type") // GARAGE | SHOWROOM
-  outletId         String   @map("outlet_id") @db.Uuid
-  slotDate         DateTime @map("slot_date") @db.Date
-  slotLabel        String   @map("slot_label")
-  maxCapacity      Int      @map("max_capacity")
-  bookedCount      Int      @default(0) @map("booked_count")
+  id          String   @id @default(uuid()) @db.Uuid
+  outletType  String   @map("outlet_type") // GARAGE | SHOWROOM
+  outletId    String   @map("outlet_id") @db.Uuid
+  slotDate    DateTime @map("slot_date") @db.Date
+  slotLabel   String   @map("slot_label")
+  maxCapacity Int      @map("max_capacity")
+  bookedCount Int      @default(0) @map("booked_count")
 
   slots BookingSlot[]
 
@@ -999,16 +1001,16 @@ model BookingCapacity {
 }
 
 model BookingSlot {
-  id               String          @id @default(uuid()) @db.Uuid
-  capacityId       String          @map("capacity_id") @db.Uuid
-  garageBranchId   String?         @map("garage_branch_id") @db.Uuid
-  showroomBranchId String?         @map("showroom_branch_id") @db.Uuid
-  slotDate         DateTime        @map("slot_date") @db.Date
-  slotLabel        String          @map("slot_label")
+  id               String   @id @default(uuid()) @db.Uuid
+  capacityId       String   @map("capacity_id") @db.Uuid
+  garageBranchId   String?  @map("garage_branch_id") @db.Uuid
+  showroomBranchId String?  @map("showroom_branch_id") @db.Uuid
+  slotDate         DateTime @map("slot_date") @db.Date
+  slotLabel        String   @map("slot_label")
 
-  capacity       BookingCapacity @relation(fields: [capacityId], references: [id], onDelete: Cascade)
-  garageBranch   GarageBranch?   @relation(fields: [garageBranchId], references: [id])
-  showroomBranch ShowroomBranch? @relation(fields: [showroomBranchId], references: [id])
+  capacity       BookingCapacity  @relation(fields: [capacityId], references: [id], onDelete: Cascade)
+  garageBranch   GarageBranch?    @relation(fields: [garageBranchId], references: [id])
+  showroomBranch ShowroomBranch?  @relation(fields: [showroomBranchId], references: [id])
   bookings       ServiceBooking[]
 
   @@map("booking_slots")
@@ -1178,6 +1180,7 @@ model Payment {
   userId            String         @map("user_id") @db.Uuid
   purpose           PaymentPurpose
   referenceId       String         @map("reference_id")
+  subscriptionPlanCode String?     @map("subscription_plan_code")
   amountInr         Int            @map("amount_inr")
   currency          String         @default("INR")
   razorpayOrderId   String?        @unique @map("razorpay_order_id")
@@ -1195,13 +1198,13 @@ model Payment {
 }
 
 model PaymentAttempt {
-  id          String        @id @default(uuid()) @db.Uuid
-  paymentId   String        @map("payment_id") @db.Uuid
-  gateway     String        @default("RAZORPAY")
-  status      PaymentStatus
-  errorCode   String?       @map("error_code")
-  errorDesc   String?       @map("error_desc")
-  createdAt   DateTime      @default(now()) @map("created_at")
+  id        String        @id @default(uuid()) @db.Uuid
+  paymentId String        @map("payment_id") @db.Uuid
+  gateway   String        @default("RAZORPAY")
+  status    PaymentStatus
+  errorCode String?       @map("error_code")
+  errorDesc String?       @map("error_desc")
+  createdAt DateTime      @default(now()) @map("created_at")
 
   payment Payment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
 
@@ -1219,15 +1222,15 @@ model PaymentWebhook {
 }
 
 model Refund {
-  id         String       @id @default(uuid()) @db.Uuid
-  paymentId  String?      @map("payment_id") @db.Uuid
-  code       String       @unique
-  riderId    String       @map("rider_id") @db.Uuid
-  amountInr  Int          @default(50) @map("amount_inr")
-  reason     String
-  status     RefundStatus @default(INITIATED)
-  createdAt  DateTime     @default(now()) @map("created_at")
-  updatedAt  DateTime     @updatedAt @map("updated_at")
+  id        String       @id @default(uuid()) @db.Uuid
+  paymentId String?      @map("payment_id") @db.Uuid
+  code      String       @unique
+  riderId   String       @map("rider_id") @db.Uuid
+  amountInr Int          @default(50) @map("amount_inr")
+  reason    String
+  status    RefundStatus @default(INITIATED)
+  createdAt DateTime     @default(now()) @map("created_at")
+  updatedAt DateTime     @updatedAt @map("updated_at")
 
   payment      Payment?            @relation(fields: [paymentId], references: [id])
   transactions RefundTransaction[]
@@ -1268,17 +1271,17 @@ model SubscriptionPlan {
 }
 
 model Subscription {
-  id                 String                @id @default(uuid()) @db.Uuid
-  planId             String                @map("plan_id") @db.Uuid
-  ownerType          SubscriptionOwnerType @map("owner_type")
-  garageBranchId     String?               @map("garage_branch_id") @db.Uuid
-  showroomBranchId   String?               @map("showroom_branch_id") @db.Uuid
-  extraSupervisorId  String?               @map("extra_supervisor_id") @db.Uuid
-  status             SubscriptionStatus    @default(PENDING_PAYMENT)
-  startsAt           DateTime              @default(now()) @map("starts_at")
-  renewalDate        DateTime              @map("renewal_date")
-  createdAt          DateTime              @default(now()) @map("created_at")
-  updatedAt          DateTime              @updatedAt @map("updated_at")
+  id                String                @id @default(uuid()) @db.Uuid
+  planId            String                @map("plan_id") @db.Uuid
+  ownerType         SubscriptionOwnerType @map("owner_type")
+  garageBranchId    String?               @map("garage_branch_id") @db.Uuid
+  showroomBranchId  String?               @map("showroom_branch_id") @db.Uuid
+  extraSupervisorId String?               @map("extra_supervisor_id") @db.Uuid
+  status            SubscriptionStatus    @default(PENDING_PAYMENT)
+  startsAt          DateTime              @default(now()) @map("starts_at")
+  renewalDate       DateTime              @map("renewal_date")
+  createdAt         DateTime              @default(now()) @map("created_at")
+  updatedAt         DateTime              @updatedAt @map("updated_at")
 
   plan           SubscriptionPlan          @relation(fields: [planId], references: [id])
   garageBranch   GarageBranch?             @relation(fields: [garageBranchId], references: [id])
@@ -1293,13 +1296,13 @@ model Subscription {
 }
 
 model SubscriptionTransaction {
-  id             String   @id @default(uuid()) @db.Uuid
-  subscriptionId String   @map("subscription_id") @db.Uuid
-  invoiceCode    String   @unique @map("invoice_code")
-  amountInr      Int      @map("amount_inr")
-  status         String   // PAID | PENDING | FAILED
+  id             String    @id @default(uuid()) @db.Uuid
+  subscriptionId String    @map("subscription_id") @db.Uuid
+  invoiceCode    String    @unique @map("invoice_code")
+  amountInr      Int       @map("amount_inr")
+  status         String // PAID | PENDING | FAILED
   paidAt         DateTime? @map("paid_at")
-  createdAt      DateTime @default(now()) @map("created_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
 
   subscription Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
 
@@ -1477,26 +1480,26 @@ model SellerProfile {
 }
 
 model MarketplaceListing {
-  id               String                  @id @default(uuid()) @db.Uuid
-  code             String                  @unique
-  sellerProfileId  String                  @map("seller_profile_id") @db.Uuid
-  categoryId       String                  @map("category_id") @db.Uuid
-  condition        ListingCondition
-  brand            String
-  model            String
-  year             Int
-  kilometres       Int                     @default(0)
-  owners           Int                     @default(1)
-  priceInr         Int                     @map("price_inr")
-  area             String
-  regNumberMasked  String                  @map("reg_number_masked")
-  description      String
-  contactMode      String                  @default("CALL_ONLY") @map("contact_mode")
-  status           ListingModerationStatus @default(PENDING_REVIEW)
-  enquiriesCount   Int                     @default(0) @map("enquiries_count")
-  createdAt        DateTime                @default(now()) @map("created_at")
-  updatedAt        DateTime                @updatedAt @map("updated_at")
-  deletedAt        DateTime?               @map("deleted_at")
+  id              String                  @id @default(uuid()) @db.Uuid
+  code            String                  @unique
+  sellerProfileId String                  @map("seller_profile_id") @db.Uuid
+  categoryId      String                  @map("category_id") @db.Uuid
+  condition       ListingCondition
+  brand           String
+  model           String
+  year            Int
+  kilometres      Int                     @default(0)
+  owners          Int                     @default(1)
+  priceInr        Int                     @map("price_inr")
+  area            String
+  regNumberMasked String                  @map("reg_number_masked")
+  description     String
+  contactMode     String                  @default("CALL_ONLY") @map("contact_mode")
+  status          ListingModerationStatus @default(PENDING_REVIEW)
+  enquiriesCount  Int                     @default(0) @map("enquiries_count")
+  createdAt       DateTime                @default(now()) @map("created_at")
+  updatedAt       DateTime                @updatedAt @map("updated_at")
+  deletedAt       DateTime?               @map("deleted_at")
 
   seller     SellerProfile             @relation(fields: [sellerProfileId], references: [id])
   category   MarketplaceCategory       @relation(fields: [categoryId], references: [id])
@@ -1519,12 +1522,12 @@ model MarketplaceListingImage {
 }
 
 model ListingModeration {
-  id            String                  @id @default(uuid()) @db.Uuid
-  listingId     String                  @unique @map("listing_id") @db.Uuid
-  moderatorId   String?                 @map("moderator_id") @db.Uuid
-  status        ListingModerationStatus
-  note          String?
-  moderatedAt   DateTime                @default(now()) @map("moderated_at")
+  id          String                  @id @default(uuid()) @db.Uuid
+  listingId   String                  @unique @map("listing_id") @db.Uuid
+  moderatorId String?                 @map("moderator_id") @db.Uuid
+  status      ListingModerationStatus
+  note        String?
+  moderatedAt DateTime                @default(now()) @map("moderated_at")
 
   listing MarketplaceListing @relation(fields: [listingId], references: [id], onDelete: Cascade)
 

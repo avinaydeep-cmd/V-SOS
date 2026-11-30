@@ -35,11 +35,21 @@ describe('Concurrent Booking Capacity Guard, Additional Work Approval & Razorpay
     const approvals: Array<Record<string, unknown>> = [];
 
     const mockPrisma = {
+      garageBranch: {
+        findFirst: async () => ({
+          temporaryPause: false,
+          workingHours: [{ openTime: '09:00', closeTime: '17:00', isClosed: false }],
+          holidays: [],
+        }),
+      },
       riderProfile: {
         findUnique: async () => ({ id: 'rp-1', userId: '11111111-1111-4111-8111-111111111111' }),
       },
       garageCapacity: {
         findUnique: async () => ({ slotsPerWindow: 2 }),
+      },
+      garageService: {
+        findFirst: async () => ({ name: 'General Service', basePriceInr: 650, durationMins: 60 }),
       },
       bookingCapacity: {
         upsert: async () => ({ id: 'cap-1', maxCapacity: 2, bookedCount }),
@@ -89,10 +99,11 @@ describe('Concurrent Booking Capacity Guard, Additional Work Approval & Razorpay
       .send({
         outletType: 'GARAGE',
         outletId: '55555555-5555-4555-8555-555555555555',
+        serviceId: '66666666-6666-4666-8666-666666666666',
         serviceType: 'General Service',
         problemDescription: 'Routine checkup',
         scheduledDate: '2026-11-25',
-        timeSlot: '10:00 AM',
+        timeSlot: '09:00 AM',
       });
 
     expect(oversellRes.status).toBe(409);
@@ -138,9 +149,23 @@ describe('Concurrent Booking Capacity Guard, Additional Work Approval & Razorpay
         },
       },
       payment: {
-        updateMany: async ({ data }: { data: { status: PaymentStatus } }) => {
+        findUnique: async ({ where }: { where: { razorpayOrderId: string } }) =>
+          where.razorpayOrderId === 'order_123'
+            ? {
+                id: 'payment-1',
+                userId: 'user-1',
+                purpose: 'SOS_FEE',
+                referenceId: 'sos-1',
+                amountInr: 50,
+                currency: 'INR',
+                status: paymentStatus,
+                razorpayOrderId: 'order_123',
+                razorpayPaymentId: null,
+              }
+            : null,
+        update: async ({ data }: { data: { status: PaymentStatus } }) => {
           paymentStatus = data.status;
-          return { count: 1 };
+          return { status: data.status };
         },
       },
       $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(mockPrisma),
@@ -149,7 +174,17 @@ describe('Concurrent Booking Capacity Guard, Additional Work Approval & Razorpay
     const app = createBackendApp(mockPrisma);
     const payload = JSON.stringify({
       event: 'payment.captured',
-      payload: { payment: { entity: { id: 'pay_123', order_id: 'order_123' } } },
+      payload: {
+        payment: {
+          entity: {
+            id: 'pay_123',
+            order_id: 'order_123',
+            amount: 5000,
+            currency: 'INR',
+            status: 'captured',
+          },
+        },
+      },
     });
 
     // Invalid signature -> 401

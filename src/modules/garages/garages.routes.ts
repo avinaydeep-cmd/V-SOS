@@ -2,7 +2,9 @@ import { PrismaClient, SosStatus, StaffStatus } from '@prisma/client';
 import { Router } from 'express';
 import { z } from 'zod';
 import { assertBranchAccess, AuthedRequest, requireAuth, requireRole } from '../../common/auth.middleware';
+import { BranchScheduleSchema } from '../../common/branchSchedule';
 import { AppError, asyncHandler } from '../../common/errors';
+import { CreateOutletServiceSchema, UpdateOutletServiceSchema } from '../../common/outletService';
 import { validateRequest } from '../../common/validate';
 import { SosDispatchService } from '../sos/sos.service';
 
@@ -33,6 +35,22 @@ const MechanicCreateSchema = z.object({
   name: z.string().min(2).max(80),
   phone: z.string().min(8).max(20),
   skills: z.array(z.string()).default(['General Service']),
+});
+
+const MechanicUpdateSchema = z
+  .object({
+    name: z.string().min(2).max(80).optional(),
+    phone: z.string().min(8).max(20).optional(),
+    status: z.nativeEnum(StaffStatus).optional(),
+  })
+  .refine((value) => Object.keys(value).length > 0);
+
+const CapacitySchema = z.object({
+  slotsPerWindow: z.number().int().min(1).max(20),
+});
+
+const TemporaryPauseSchema = z.object({
+  temporaryPause: z.boolean(),
 });
 
 const SosLocationSchema = z.object({
@@ -119,13 +137,138 @@ export function createGaragesRouter(prisma: PrismaClient): Router {
       const branches = await prisma.garageBranch.findMany({
         where: { id: { in: req.auth!.garageBranchIds }, deletedAt: null },
         include: {
-          mechanics: { where: { deletedAt: null } },
+          mechanics: { where: { deletedAt: null }, include: { skills: true } },
           services: true,
           brands: { include: { brand: true } },
-          subscriptions: { include: { plan: true }, orderBy: { createdAt: 'desc' }, take: 3 },
+          workingHours: true,
+          holidays: true,
+          capacities: true,
+          documents: true,
+          subscriptions: {
+            include: { plan: true, transactions: { orderBy: { createdAt: 'desc' } } },
+            orderBy: { createdAt: 'desc' },
+          },
         },
       });
       res.json({ success: true, data: { branches } });
+    })
+  );
+
+  router.put(
+    '/me/:branchId/schedule',
+    requireAuth,
+    requireRole('GARAGE', 'ADMIN'),
+    validateRequest({ body: BranchScheduleSchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      assertBranchAccess(req.auth!, 'GARAGE', req.params.branchId);
+      const schedule = req.body as z.infer<typeof BranchScheduleSchema>;
+      const saved = await prisma.$transaction(async (tx) => {
+        const branch = await tx.garageBranch.findFirst({
+          where: { id: req.params.branchId, deletedAt: null },
+          select: { id: true },
+        });
+        if (!branch) throw new AppError(404, 'BRANCH_NOT_FOUND', 'Garage branch not found.');
+
+        for (const hours of schedule.workingHours) {
+          await tx.garageWorkingHour.upsert({
+            where: {
+              garageBranchId_dayOfWeek: {
+                garageBranchId: branch.id,
+                dayOfWeek: hours.dayOfWeek,
+              },
+            },
+            update: {
+              openTime: hours.openTime,
+              closeTime: hours.closeTime,
+              isClosed: hours.isClosed,
+            },
+            create: { garageBranchId: branch.id, ...hours },
+          });
+        }
+        const capacity = await tx.garageCapacity.upsert({
+          where: { garageBranchId: branch.id },
+          update: { slotIntervalMins: schedule.slotIntervalMins },
+          create: { garageBranchId: branch.id, slotIntervalMins: schedule.slotIntervalMins },
+        });
+        const workingHours = await tx.garageWorkingHour.findMany({
+          where: { garageBranchId: branch.id },
+          orderBy: { dayOfWeek: 'asc' },
+        });
+        return { workingHours, slotIntervalMins: capacity.slotIntervalMins };
+      });
+
+      res.json({ success: true, data: saved });
+    })
+  );
+
+  router.patch(
+    '/me/:branchId/capacity',
+    requireAuth,
+    requireRole('GARAGE', 'ADMIN'),
+    validateRequest({ body: CapacitySchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const branchId = z.string().uuid().parse(req.params.branchId);
+      assertBranchAccess(req.auth!, 'GARAGE', branchId);
+      const branch = await prisma.garageBranch.findFirst({
+        where: { id: branchId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!branch) throw new AppError(404, 'BRANCH_NOT_FOUND', 'Garage branch not found.');
+
+      const capacity = await prisma.garageCapacity.upsert({
+        where: { garageBranchId: branch.id },
+        update: { slotsPerWindow: req.body.slotsPerWindow },
+        create: { garageBranchId: branch.id, slotsPerWindow: req.body.slotsPerWindow },
+      });
+      res.json({ success: true, data: { capacity } });
+    })
+  );
+
+  router.post(
+    '/me/:branchId/services',
+    requireAuth,
+    requireRole('GARAGE', 'ADMIN'),
+    validateRequest({ body: CreateOutletServiceSchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const branchId = z.string().uuid().parse(req.params.branchId);
+      assertBranchAccess(req.auth!, 'GARAGE', branchId);
+      const branch = await prisma.garageBranch.findFirst({
+        where: { id: branchId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!branch) throw new AppError(404, 'BRANCH_NOT_FOUND', 'Garage branch not found.');
+
+      const service = await prisma.garageService.create({
+        data: {
+          garageBranchId: branch.id,
+          ...(req.body as z.infer<typeof CreateOutletServiceSchema>),
+        },
+      });
+      res.status(201).json({ success: true, data: { service } });
+    })
+  );
+
+  router.patch(
+    '/me/:branchId/services/:serviceId',
+    requireAuth,
+    requireRole('GARAGE', 'ADMIN'),
+    validateRequest({ body: UpdateOutletServiceSchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const branchId = z.string().uuid().parse(req.params.branchId);
+      const serviceId = z.string().uuid().parse(req.params.serviceId);
+      assertBranchAccess(req.auth!, 'GARAGE', branchId);
+
+      const updated = await prisma.garageService.updateMany({
+        where: { id: serviceId, garageBranchId: branchId },
+        data: req.body as z.infer<typeof UpdateOutletServiceSchema>,
+      });
+      if (updated.count === 0) throw new AppError(404, 'SERVICE_NOT_FOUND', 'Service not found for this branch.');
+
+      const service = await prisma.garageService.findFirst({
+        where: { id: serviceId, garageBranchId: branchId },
+      });
+      if (!service) throw new AppError(404, 'SERVICE_NOT_FOUND', 'Service not found for this branch.');
+      res.json({ success: true, data: { service } });
     })
   );
 
@@ -159,6 +302,28 @@ export function createGaragesRouter(prisma: PrismaClient): Router {
         data: { sosEnabled: !branch.sosEnabled },
       });
 
+      res.json({ success: true, data: { branch: updated } });
+    })
+  );
+
+  router.patch(
+    '/me/:branchId/temporary-pause',
+    requireAuth,
+    requireRole('GARAGE', 'ADMIN'),
+    validateRequest({ body: TemporaryPauseSchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const branchId = z.string().uuid().parse(req.params.branchId);
+      assertBranchAccess(req.auth!, 'GARAGE', branchId);
+      const branch = await prisma.garageBranch.findFirst({
+        where: { id: branchId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!branch) throw new AppError(404, 'BRANCH_NOT_FOUND', 'Garage branch not found.');
+
+      const updated = await prisma.garageBranch.update({
+        where: { id: branch.id },
+        data: { temporaryPause: req.body.temporaryPause },
+      });
       res.json({ success: true, data: { branch: updated } });
     })
   );
@@ -270,9 +435,15 @@ export function createGaragesRouter(prisma: PrismaClient): Router {
     validateRequest({ body: MechanicCreateSchema }),
     asyncHandler(async (req: AuthedRequest, res) => {
       assertBranchAccess(req.auth!, 'GARAGE', req.body.garageBranchId);
+      const branch = await prisma.garageBranch.findFirst({
+        where: { id: req.body.garageBranchId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!branch) throw new AppError(404, 'BRANCH_NOT_FOUND', 'Garage branch not found.');
+
       const mech = await prisma.garageMechanic.create({
         data: {
-          garageBranchId: req.body.garageBranchId,
+          garageBranchId: branch.id,
           name: req.body.name,
           phone: req.body.phone,
           status: StaffStatus.AVAILABLE,
@@ -283,6 +454,35 @@ export function createGaragesRouter(prisma: PrismaClient): Router {
         include: { skills: true },
       });
       res.status(201).json({ success: true, data: { mechanic: mech } });
+    })
+  );
+
+  router.patch(
+    '/me/:branchId/mechanics/:mechanicId',
+    requireAuth,
+    requireRole('GARAGE', 'ADMIN'),
+    validateRequest({ body: MechanicUpdateSchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const branchId = z.string().uuid().parse(req.params.branchId);
+      const mechanicId = z.string().uuid().parse(req.params.mechanicId);
+      assertBranchAccess(req.auth!, 'GARAGE', branchId);
+
+      const updated = await prisma.garageMechanic.updateMany({
+        where: { id: mechanicId, garageBranchId: branchId, deletedAt: null },
+        data: req.body,
+      });
+      if (updated.count === 0) {
+        throw new AppError(404, 'MECHANIC_NOT_FOUND', 'Mechanic not found for this branch.');
+      }
+
+      const mechanic = await prisma.garageMechanic.findFirst({
+        where: { id: mechanicId, garageBranchId: branchId, deletedAt: null },
+        include: { skills: true },
+      });
+      if (!mechanic) {
+        throw new AppError(404, 'MECHANIC_NOT_FOUND', 'Mechanic not found for this branch.');
+      }
+      res.json({ success: true, data: { mechanic } });
     })
   );
 

@@ -540,7 +540,7 @@ export class AuthService {
       userRoles: { role: { code: AuthRoleType }; garageBranchId: string | null; showroomBranchId: string | null }[];
       riderProfile: { id: string } | null;
       showroomManagers: { showroomBranchId: string }[];
-      showroomSupervisor: { id: string; showroomBranchId: string } | null;
+      showroomSupervisor: { id: string; showroomBranchId: string; active: boolean } | null;
     },
     meta: { platform?: string; deviceName?: string; ipAddress?: string; userAgent?: string }
   ) {
@@ -662,20 +662,24 @@ export class AuthService {
       userRoles: { role: { code: AuthRoleType }; garageBranchId: string | null; showroomBranchId: string | null }[];
       riderProfile: { id: string } | null;
       showroomManagers: { showroomBranchId: string }[];
-      showroomSupervisor: { id: string; showroomBranchId: string } | null;
+      showroomSupervisor: { id: string; showroomBranchId: string; active: boolean } | null;
     },
     sessionId: string
   ): AccessTokenClaims {
-    const primaryRole = (user.userRoles[0]?.role.code || 'RIDER') as ApiRole;
-    const garageBranchIds = user.userRoles
+    const activeSupervisor = user.showroomSupervisor?.active ? user.showroomSupervisor : null;
+    const activeUserRoles = user.userRoles.filter(
+      (userRole) => userRole.role.code !== AuthRoleType.SUPERVISOR || activeSupervisor !== null
+    );
+    const primaryRole = (activeUserRoles[0]?.role.code || 'RIDER') as ApiRole;
+    const garageBranchIds = activeUserRoles
       .map((ur) => ur.garageBranchId)
       .filter((id): id is string => Boolean(id));
 
     const showroomBranchIds = Array.from(
       new Set([
-        ...user.userRoles.map((ur) => ur.showroomBranchId).filter((id): id is string => Boolean(id)),
+        ...activeUserRoles.map((ur) => ur.showroomBranchId).filter((id): id is string => Boolean(id)),
         ...user.showroomManagers.map((m) => m.showroomBranchId),
-        ...(user.showroomSupervisor ? [user.showroomSupervisor.showroomBranchId] : []),
+        ...(activeSupervisor ? [activeSupervisor.showroomBranchId] : []),
       ])
     );
 
@@ -687,7 +691,7 @@ export class AuthService {
       name: user.profile?.fullName || 'BIKE SOS User',
       garageBranchIds,
       showroomBranchIds,
-      supervisorId: user.showroomSupervisor?.id,
+      supervisorId: activeSupervisor?.id,
       riderProfileId: user.riderProfile?.id,
     };
   }

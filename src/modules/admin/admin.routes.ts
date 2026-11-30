@@ -23,6 +23,10 @@ const VerifyOutletSchema = z.object({
   note: z.string().max(400).optional(),
 });
 
+const UpdateCallOnlySchema = z.object({
+  isCallOnly: z.boolean(),
+});
+
 const ModerateListingSchema = z.object({
   status: z.nativeEnum(ListingModerationStatus),
   note: z.string().max(400).optional(),
@@ -95,9 +99,14 @@ export function createAdminRouter(prisma: PrismaClient): Router {
         prisma.garageBranch.findMany({
           where: { deletedAt: null },
           include: {
-            garage: { select: { ownerUserId: true, legalName: true, ownerName: true } },
+            garage: {
+              select: { ownerUserId: true, legalName: true, ownerName: true, complaintsCount: true, qualityFlagged: true },
+            },
             documents: true,
-            subscriptions: { include: { plan: true }, orderBy: { createdAt: 'desc' }, take: 1 },
+            subscriptions: {
+              include: { plan: true, transactions: { orderBy: { createdAt: 'desc' } } },
+              orderBy: { createdAt: 'desc' },
+            },
           },
           orderBy: { createdAt: 'desc' },
         }),
@@ -105,8 +114,19 @@ export function createAdminRouter(prisma: PrismaClient): Router {
           where: { deletedAt: null },
           include: {
             showroom: { include: { brand: true } },
-            supervisors: true,
-            subscriptions: { include: { plan: true }, orderBy: { createdAt: 'desc' }, take: 1 },
+            supervisors: {
+              where: { deletedAt: null },
+              include: {
+                subscriptions: {
+                  include: { plan: true, transactions: { orderBy: { createdAt: 'desc' } } },
+                  orderBy: { createdAt: 'desc' },
+                },
+              },
+            },
+            subscriptions: {
+              include: { plan: true, transactions: { orderBy: { createdAt: 'desc' } } },
+              orderBy: { createdAt: 'desc' },
+            },
           },
           orderBy: { createdAt: 'desc' },
         }),
@@ -115,13 +135,24 @@ export function createAdminRouter(prisma: PrismaClient): Router {
             rider: { include: { user: { include: { profile: true } } } },
             currentGarage: { select: { id: true, name: true, area: true } },
             sosRefund: true,
+            statusHistory: { orderBy: { createdAt: 'asc' } },
           },
           orderBy: { createdAt: 'desc' },
           take: 50,
         }),
         prisma.serviceBooking.count(),
         prisma.refund.findMany({
-          include: { transactions: true, sosRefund: true },
+          include: {
+            payment: true,
+            transactions: true,
+            sosRefund: {
+              include: {
+                sosRequest: {
+                  include: { rider: { include: { user: { include: { profile: true } } } } },
+                },
+              },
+            },
+          },
           orderBy: { createdAt: 'desc' },
         }),
         prisma.complaint.findMany({
@@ -256,6 +287,66 @@ export function createAdminRouter(prisma: PrismaClient): Router {
       });
 
       socketGateway.emitToShowroom(branch.id, 'showroom:verification_updated', { status: nextStatus });
+      res.json({ success: true, data: { branch: updated } });
+    })
+  );
+
+  router.patch(
+    '/garages/:branchId/call-only',
+    validateRequest({ body: UpdateCallOnlySchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const branchId = z.string().uuid().parse(req.params.branchId);
+      const branch = await prisma.garageBranch.findFirst({
+        where: { id: branchId, deletedAt: null },
+        select: { id: true, name: true, isCallOnly: true },
+      });
+      if (!branch) throw new AppError(404, 'GARAGE_BRANCH_NOT_FOUND', 'Garage branch not found.');
+
+      const updated = await prisma.garageBranch.update({
+        where: { id: branch.id },
+        data: { isCallOnly: req.body.isCallOnly },
+      });
+      await recordAuditLog(prisma, {
+        actorUserId: req.auth!.sub,
+        actorName: req.auth!.name,
+        actorRole: 'ADMIN',
+        action: 'Garage Call-Only Status Updated',
+        module: 'Garages',
+        entity: branch.name,
+        previousValue: String(branch.isCallOnly),
+        updatedValue: String(updated.isCallOnly),
+      });
+      socketGateway.emitToGarage(branch.id, 'garage:call_only_updated', { isCallOnly: updated.isCallOnly });
+      res.json({ success: true, data: { branch: updated } });
+    })
+  );
+
+  router.patch(
+    '/showrooms/:branchId/call-only',
+    validateRequest({ body: UpdateCallOnlySchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const branchId = z.string().uuid().parse(req.params.branchId);
+      const branch = await prisma.showroomBranch.findFirst({
+        where: { id: branchId, deletedAt: null },
+        select: { id: true, name: true, isCallOnly: true },
+      });
+      if (!branch) throw new AppError(404, 'SHOWROOM_BRANCH_NOT_FOUND', 'Showroom branch not found.');
+
+      const updated = await prisma.showroomBranch.update({
+        where: { id: branch.id },
+        data: { isCallOnly: req.body.isCallOnly },
+      });
+      await recordAuditLog(prisma, {
+        actorUserId: req.auth!.sub,
+        actorName: req.auth!.name,
+        actorRole: 'ADMIN',
+        action: 'Showroom Call-Only Status Updated',
+        module: 'Showrooms',
+        entity: branch.name,
+        previousValue: String(branch.isCallOnly),
+        updatedValue: String(updated.isCallOnly),
+      });
+      socketGateway.emitToShowroom(branch.id, 'showroom:call_only_updated', { isCallOnly: updated.isCallOnly });
       res.json({ success: true, data: { branch: updated } });
     })
   );

@@ -38,6 +38,11 @@ export async function createRazorpayOrder(params: {
   };
 }
 
+export async function fetchRazorpayPayment(paymentId: string) {
+  const client = getRazorpayClient();
+  return client.payments.fetch(paymentId);
+}
+
 export function verifyRazorpayPaymentSignature(params: {
   orderId: string;
   paymentId: string;

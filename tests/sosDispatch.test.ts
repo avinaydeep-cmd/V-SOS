@@ -32,11 +32,14 @@ describe('Authoritative SOS Pricing & Atomic Single-Winner Dispatch', () => {
     });
   });
 
-  it('prevents dual acceptance on same SOS offer and automatically triggers ₹50 refund on timeout exhaustion', async () => {
+  it('prevents dual acceptance and records the exact paid fee refund on timeout exhaustion', async () => {
     const sosRow: Record<string, unknown> = {
       id: 'sos-1',
       code: 'SOS-90001',
       riderId: 'rider-1',
+      idempotencyKey: 'sos-1-key',
+      bikeSosFeeInr: 73,
+      bikeSosFeePaid: true,
       status: SosStatus.OFFERED,
       currentGarageId: 'gar-1',
       attemptNumber: 1,
@@ -117,6 +120,9 @@ describe('Authoritative SOS Pricing & Atomic Single-Winner Dispatch', () => {
           return data;
         },
       },
+      payment: {
+        findFirst: async () => ({ id: 'payment-sos-1' }),
+      },
       $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(mockPrisma),
     } as unknown as PrismaClient;
 
@@ -136,7 +142,7 @@ describe('Authoritative SOS Pricing & Atomic Single-Winner Dispatch', () => {
       svc.acceptSos({ sosRequestId: 'sos-1', garageBranchId: 'gar-2', actorUserId: 'usr-gar-2' })
     ).rejects.toThrow(/no longer assigned|already accepted/i);
 
-    // Now simulate fresh offered state -> timeout cascade -> exhaustion -> ₹50 refund
+    // Now simulate fresh offered state -> timeout cascade -> exhaustion -> full-fee refund
     sosRow.status = SosStatus.OFFERED;
     sosRow.currentGarageId = 'gar-1';
     sosRow.attemptNumber = 1;
@@ -161,7 +167,7 @@ describe('Authoritative SOS Pricing & Atomic Single-Winner Dispatch', () => {
     expect((exhausted as { kind: string }).kind).toBe('FAILED');
     expect(sosRow.status).toBe(SosStatus.FAILED_NO_GARAGE);
     expect(refunds).toHaveLength(1);
-    expect(refunds[0].amountInr).toBe(50);
+    expect(refunds[0]).toMatchObject({ amountInr: 73, paymentId: 'payment-sos-1' });
     expect(refunds[0].status).toBe(RefundStatus.INITIATED);
     expect(sosRefunds).toHaveLength(1);
     expect(DispatchAttemptStatus.OFFERED).toBe('OFFERED');

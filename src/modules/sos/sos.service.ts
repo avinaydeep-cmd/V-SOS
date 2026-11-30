@@ -1,4 +1,11 @@
-import { DispatchAttemptStatus, PrismaClient, RefundStatus, SosStatus } from '@prisma/client';
+import {
+  DispatchAttemptStatus,
+  PaymentPurpose,
+  PaymentStatus,
+  PrismaClient,
+  RefundStatus,
+  SosStatus,
+} from '@prisma/client';
 import { recordAuditLog } from '../../common/audit.service';
 import { AppError } from '../../common/errors';
 import { findNearbyEligibleGaragesPostGIS } from '../../database/prisma';
@@ -28,14 +35,34 @@ export class SosDispatchService {
     gpsAccuracyMeters?: number;
     issueSummary: string;
     idempotencyKey: string;
-    paymentId?: string;
+    paymentId: string;
   }) {
     // 1. Idempotency check
     const existingByKey = await this.prisma.sosRequest.findUnique({
       where: { idempotencyKey: params.idempotencyKey },
       include: { dispatchAttempts: true, assignment: true, statusHistory: true },
     });
-    if (existingByKey) return existingByKey;
+    if (existingByKey) {
+      const owner = await this.prisma.riderProfile.findUnique({
+        where: { userId: params.userId },
+        select: { id: true },
+      });
+      if (!owner || existingByKey.riderId !== owner.id) {
+        throw new AppError(409, 'SOS_IDEMPOTENCY_KEY_REUSED', 'This SOS request key belongs to a different rider.');
+      }
+      return existingByKey;
+    }
+
+    const payment = await this.prisma.payment.findUnique({ where: { id: params.paymentId } });
+    if (
+      !payment ||
+      payment.userId !== params.userId ||
+      payment.purpose !== PaymentPurpose.SOS_FEE ||
+      payment.referenceId !== params.idempotencyKey ||
+      payment.status !== PaymentStatus.CAPTURED
+    ) {
+      throw new AppError(402, 'SOS_FEE_PAYMENT_REQUIRED', 'A verified SOS dispatch fee payment is required.');
+    }
 
     const rider = await this.prisma.riderProfile.findUnique({
       where: { userId: params.userId },
@@ -107,7 +134,7 @@ export class SosDispatchService {
     const firstCandidate = orderedCandidates[0];
 
     if (!firstCandidate) {
-      // No eligible garages within 50 km -> mark failed & automatically create ₹50 refund eligibility
+      // No eligible garages within 50 km -> mark failed & automatically create a fee refund.
       const failed = await this.prisma.$transaction(async (tx) => {
         const sos = await tx.sosRequest.create({
           data: {
@@ -121,8 +148,8 @@ export class SosDispatchService {
             gpsAccuracyMeters: params.gpsAccuracyMeters ?? 15,
             issueSummary: params.issueSummary,
             status: SosStatus.FAILED_NO_GARAGE,
-            bikeSosFeeInr: 50,
-            bikeSosFeePaid: Boolean(params.paymentId),
+            bikeSosFeeInr: payment.amountInr,
+            bikeSosFeePaid: true,
             idempotencyKey: params.idempotencyKey,
             statusHistory: {
               create: [
@@ -135,7 +162,7 @@ export class SosDispatchService {
                 {
                   status: SosStatus.FAILED_NO_GARAGE,
                   label: 'No Garage Available',
-                  detail: 'No SOS-enabled garage available within 50 km. ₹50 refund initiated.',
+                  detail: `No SOS-enabled garage available within 50 km. ₹${payment.amountInr} refund initiated.`,
                 },
               ],
             },
@@ -145,9 +172,9 @@ export class SosDispatchService {
         const refund = await tx.refund.create({
           data: {
             code: `REF-${Math.floor(10000 + Math.random() * 89999)}`,
-            paymentId: params.paymentId,
+            paymentId: payment.id,
             riderId: rider.id,
-            amountInr: 50,
+            amountInr: payment.amountInr,
             reason: 'No SOS-enabled garage available within 50 km.',
             status: RefundStatus.INITIATED,
           },
@@ -158,7 +185,7 @@ export class SosDispatchService {
             sosRequestId: sos.id,
             refundId: refund.id,
             eligibility: 'ELIGIBLE_NO_GARAGE_ACCEPTED',
-            amountInr: 50,
+            amountInr: payment.amountInr,
             status: RefundStatus.INITIATED,
           },
         });
@@ -166,12 +193,17 @@ export class SosDispatchService {
         return sos;
       });
 
-      socketGateway.emitToUser(params.userId, 'sos:failed', { sosId: failed.id, refundAmountInr: 50 });
+      socketGateway.emitToUser(params.userId, 'sos:failed', {
+        sosId: failed.id,
+        refundAmountInr: payment.amountInr,
+      });
       return failed;
     }
 
     const routeInfo = await getRoadDistanceAndEta(params.lat, params.lng, firstCandidate.lat, firstCandidate.lng);
-    const quote = computeAuthoritativeSosPricing(routeInfo.distanceKm);
+    const quote = computeAuthoritativeSosPricing(routeInfo.distanceKm, {
+      riderSosFeeInr: payment.amountInr,
+    });
     const offerExpiresAt = new Date(Date.now() + 30_000);
 
     const createdSos = await this.prisma.$transaction(async (tx) => {
@@ -196,7 +228,7 @@ export class SosDispatchService {
           garageBaseFeeInr: quote.garageBaseFeeInr,
           extraKmFeeInr: quote.extraKmFeeInr,
           totalGarageFeeInr: quote.totalGarageFeeInr,
-          bikeSosFeePaid: Boolean(params.paymentId),
+          bikeSosFeePaid: true,
           idempotencyKey: params.idempotencyKey,
           dispatchQueue: {
             create: {
@@ -437,11 +469,21 @@ export class SosDispatchService {
           },
         });
 
+        const feePayment = await tx.payment.findFirst({
+          where: {
+            purpose: PaymentPurpose.SOS_FEE,
+            referenceId: sos.idempotencyKey,
+            status: PaymentStatus.CAPTURED,
+          },
+          select: { id: true },
+        });
+        const refundAmountInr = sos.bikeSosFeeInr;
         const refund = await tx.refund.create({
           data: {
             code: `REF-${Math.floor(10000 + Math.random() * 89999)}`,
             riderId: sos.riderId,
-            amountInr: 50,
+            paymentId: feePayment?.id,
+            amountInr: refundAmountInr,
             reason: 'All eligible garages declined or timed out.',
             status: RefundStatus.INITIATED,
           },
@@ -452,7 +494,7 @@ export class SosDispatchService {
             sosRequestId: sos.id,
             refundId: refund.id,
             eligibility: 'ELIGIBLE_NO_GARAGE_ACCEPTED',
-            amountInr: 50,
+            amountInr: refundAmountInr,
             status: RefundStatus.INITIATED,
           },
         });
@@ -462,12 +504,12 @@ export class SosDispatchService {
             sosRequestId: sos.id,
             status: SosStatus.FAILED_NO_GARAGE,
             label: 'No Garage Accepted',
-            detail: 'All garages skipped/timed out. ₹50 BIKE SOS refund initiated.',
+            detail: `All garages skipped/timed out. ₹${refundAmountInr} BIKE SOS refund initiated.`,
           },
         });
 
         const rider = await tx.riderProfile.findUnique({ where: { id: sos.riderId } });
-        return { kind: 'FAILED' as const, sos, riderUserId: rider?.userId };
+        return { kind: 'FAILED' as const, sos, riderUserId: rider?.userId, refundAmountInr };
       }
 
       const routeInfo = await getRoadDistanceAndEta(sos.lat, sos.lng, nextGarage.lat, nextGarage.lng);
@@ -553,7 +595,7 @@ export class SosDispatchService {
     } else if (nextAction.kind === 'FAILED' && nextAction.riderUserId) {
       socketGateway.emitToUser(nextAction.riderUserId, 'sos:failed', {
         sosId: nextAction.sos.id,
-        refundAmountInr: 50,
+        refundAmountInr: nextAction.refundAmountInr,
       });
     }
 
@@ -625,11 +667,21 @@ export class SosDispatchService {
       }
 
       if (params.nextStatus === SosStatus.UNABLE_TO_SERVICE) {
+        const feePayment = await tx.payment.findFirst({
+          where: {
+            purpose: PaymentPurpose.SOS_FEE,
+            referenceId: sos.idempotencyKey,
+            status: PaymentStatus.CAPTURED,
+          },
+          select: { id: true },
+        });
+        const refundAmountInr = sos.bikeSosFeeInr;
         const refund = await tx.refund.create({
           data: {
             code: `REF-${Math.floor(10000 + Math.random() * 89999)}`,
             riderId: sos.riderId,
-            amountInr: 50,
+            paymentId: feePayment?.id,
+            amountInr: refundAmountInr,
             reason: 'Mechanic arrived on-site but vehicle could not be serviced on-site.',
             status: RefundStatus.INITIATED,
           },
@@ -639,7 +691,7 @@ export class SosDispatchService {
             sosRequestId: sos.id,
             refundId: refund.id,
             eligibility: 'ELIGIBLE_UNABLE_TO_SERVICE_ONSITE',
-            amountInr: 50,
+            amountInr: refundAmountInr,
             status: RefundStatus.INITIATED,
           },
         });

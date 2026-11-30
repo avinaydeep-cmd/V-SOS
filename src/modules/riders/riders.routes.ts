@@ -23,6 +23,8 @@ const AddressSchema = z.object({
   isDefault: z.boolean().optional().default(true),
 });
 
+const UpdateAddressSchema = AddressSchema.partial().refine((value) => Object.keys(value).length > 0);
+
 const VehicleCreateSchema = z.object({
   brandName: z.string().min(2).max(60),
   modelName: z.string().min(1).max(80),
@@ -116,6 +118,34 @@ export function createRidersRouter(prisma: PrismaClient): Router {
       });
 
       res.status(201).json({ success: true, data: { address: addr } });
+    })
+  );
+
+  router.patch(
+    '/me/addresses/:id',
+    validateRequest({ body: UpdateAddressSchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const rider = await prisma.riderProfile.findUnique({ where: { userId: req.auth!.sub } });
+      if (!rider) throw new AppError(404, 'RIDER_NOT_FOUND', 'Rider profile not found.');
+      const addressId = z.string().uuid().parse(req.params.id);
+      const address = await prisma.riderAddress.findFirst({
+        where: { id: addressId, riderId: rider.id },
+      });
+      if (!address) throw new AppError(404, 'ADDRESS_NOT_FOUND', 'Rider address not found.');
+
+      const updatedAddress = await prisma.$transaction(async (tx) => {
+        if (req.body.isDefault) {
+          await tx.riderAddress.updateMany({
+            where: { riderId: rider.id, id: { not: address.id } },
+            data: { isDefault: false },
+          });
+        }
+        return tx.riderAddress.update({
+          where: { id: address.id },
+          data: req.body,
+        });
+      });
+      res.json({ success: true, data: { address: updatedAddress } });
     })
   );
 

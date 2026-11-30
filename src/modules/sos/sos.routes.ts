@@ -16,7 +16,7 @@ const CreateSosSchema = z.object({
   gpsAccuracyMeters: z.number().int().min(1).max(2000).optional(),
   issueSummary: z.string().min(3).max(400),
   idempotencyKey: z.string().min(8).max(100),
-  paymentId: z.string().uuid().optional(),
+  paymentId: z.string().uuid(),
 });
 
 const CancelSosSchema = z.object({
@@ -36,7 +36,12 @@ export function createSosRouter(prisma: PrismaClient): Router {
     '/quote',
     asyncHandler(async (req, res) => {
       const distanceKm = Number(req.query.distanceKm || 5);
-      res.json({ success: true, data: { quote: computeAuthoritativeSosPricing(distanceKm) } });
+      const feeSetting = await prisma.systemSetting.findUnique({ where: { key: 'sos.rider_fee_inr' } });
+      const riderSosFeeInr = Number(feeSetting?.value || 50);
+      res.json({
+        success: true,
+        data: { quote: computeAuthoritativeSosPricing(distanceKm, { riderSosFeeInr }) },
+      });
     })
   );
 

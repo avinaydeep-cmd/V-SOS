@@ -5,6 +5,71 @@ import { asyncHandler } from '../../common/errors';
 import { validateRequest } from '../../common/validate';
 import { haversineDistanceKm } from '../sos/pricing.service';
 
+const HYDERABAD_TIME_ZONE = 'Asia/Kolkata';
+
+function getHyderabadDateAndTime(now: Date) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: HYDERABAD_TIME_ZONE,
+    weekday: 'short',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+  const value = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value || '';
+  const weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(value('weekday'));
+  const hour = Number(value('hour'));
+  const minute = Number(value('minute'));
+  return {
+    dayOfWeek: weekday,
+    date: `${value('year')}-${value('month')}-${value('day')}`,
+    minutes: hour * 60 + minute,
+  };
+}
+
+function timeToMinutes(time: string): number | undefined {
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(time);
+  if (!match) return undefined;
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+function dateKey(value: Date | string): string {
+  return value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
+}
+
+function getOutletHoursStatus(
+  workingHours: Array<{ dayOfWeek: number; openTime: string; closeTime: string; isClosed: boolean }>,
+  holidayDates: Array<Date | string>,
+  temporaryPause = false,
+  now = new Date()
+) {
+  const local = getHyderabadDateAndTime(now);
+  const today = workingHours.find((hours) => hours.dayOfWeek === local.dayOfWeek);
+  if (!today) return { operatingHours: 'Hours not configured', isOpenNow: false };
+  if (today.isClosed) return { operatingHours: 'Closed today', isOpenNow: false };
+  if (holidayDates.some((date) => dateKey(date) === local.date)) {
+    return { operatingHours: 'Closed for holiday', isOpenNow: false };
+  }
+  if (temporaryPause) return { operatingHours: 'Temporarily paused', isOpenNow: false };
+
+  const open = timeToMinutes(today.openTime);
+  const close = timeToMinutes(today.closeTime);
+  if (open === undefined || close === undefined || open === close) {
+    return { operatingHours: 'Hours unavailable', isOpenNow: false };
+  }
+  const isOpenNow =
+    close > open
+      ? local.minutes >= open && local.minutes < close
+      : local.minutes >= open || local.minutes < close;
+  return {
+    operatingHours: `${today.openTime} - ${today.closeTime}`,
+    isOpenNow,
+  };
+}
+
 const DiscoveryQuerySchema = z.object({
   lat: z.coerce.number().min(-90).max(90).default(17.4486),
   lng: z.coerce.number().min(-180).max(180).default(78.3908),
@@ -36,6 +101,9 @@ export function createDiscoveryRouter(prisma: PrismaClient): Router {
               include: {
                 services: true,
                 brandCompatibility: { include: { brand: true } },
+                capacities: true,
+                workingHours: true,
+                holidays: true,
               },
             }),
         q.type === 'garage'
@@ -45,6 +113,8 @@ export function createDiscoveryRouter(prisma: PrismaClient): Router {
               include: {
                 showroom: { include: { brand: true } },
                 services: true,
+                capacity: true,
+                workingHours: true,
               },
             }),
       ]);
@@ -56,9 +126,17 @@ export function createDiscoveryRouter(prisma: PrismaClient): Router {
         .map((g) => {
           const distanceKm = haversineDistanceKm(q.lat, q.lng, g.lat, g.lng);
           const supportedBrands = g.brandCompatibility.map((b) => b.brand.name);
+          const holidayDates = g.holidays.map((holiday) => dateKey(holiday.holidayDate));
+          const hoursStatus = getOutletHoursStatus(
+            g.workingHours,
+            g.holidays.map((holiday) => holiday.holidayDate),
+            g.temporaryPause
+          );
+          const activeServices = g.services.filter((service) => service.isActive);
           const brandMatch = !brandLower || supportedBrands.some((b) => b.toLowerCase() === brandLower);
           const serviceMatch =
-            !serviceLower || g.services.some((s) => s.name.toLowerCase().includes(serviceLower));
+            !serviceLower ||
+            activeServices.some((service) => service.name.toLowerCase().includes(serviceLower));
           return {
             id: g.id,
             type: 'garage' as const,
@@ -70,6 +148,24 @@ export function createDiscoveryRouter(prisma: PrismaClient): Router {
             phone: g.phone,
             lat: g.lat,
             lng: g.lng,
+            services: activeServices.map((service) => ({
+              id: service.id,
+              name: service.name,
+              category: service.category,
+              basePriceInr: service.basePriceInr,
+              durationMins: service.durationMins,
+            })),
+            capacityPerSlot: g.capacities[0]?.slotsPerWindow ?? 2,
+            slotIntervalMins: g.capacities[0]?.slotIntervalMins ?? 90,
+            workingHours: g.workingHours.map(({ dayOfWeek, openTime, closeTime, isClosed }) => ({
+              dayOfWeek,
+              openTime,
+              closeTime,
+              isClosed,
+            })),
+            holidayDates,
+            temporaryPause: g.temporaryPause,
+            ...hoursStatus,
             distanceKm,
             ratingAvg: g.ratingAvg,
             reviewCount: g.reviewCount,
@@ -86,9 +182,12 @@ export function createDiscoveryRouter(prisma: PrismaClient): Router {
         .map((s) => {
           const distanceKm = haversineDistanceKm(q.lat, q.lng, s.lat, s.lng);
           const brandName = s.showroom.brand.name;
+          const hoursStatus = getOutletHoursStatus(s.workingHours, []);
+          const activeServices = s.services.filter((service) => service.isActive);
           const brandMatch = Boolean(brandLower && brandName.toLowerCase() === brandLower);
           const serviceMatch =
-            !serviceLower || s.services.some((sv) => sv.name.toLowerCase().includes(serviceLower));
+            !serviceLower ||
+            activeServices.some((service) => service.name.toLowerCase().includes(serviceLower));
           return {
             id: s.id,
             type: 'showroom' as const,
@@ -100,6 +199,23 @@ export function createDiscoveryRouter(prisma: PrismaClient): Router {
             phone: s.phone,
             lat: s.lat,
             lng: s.lng,
+            services: activeServices.map((service) => ({
+              id: service.id,
+              name: service.name,
+              category: service.category,
+              basePriceInr: service.basePriceInr,
+              durationMins: service.durationMins,
+            })),
+            capacityPerSlot: s.capacity?.slotsPerWindow ?? 3,
+            slotIntervalMins: s.capacity?.slotIntervalMins ?? 90,
+            workingHours: s.workingHours.map(({ dayOfWeek, openTime, closeTime, isClosed }) => ({
+              dayOfWeek,
+              openTime,
+              closeTime,
+              isClosed,
+            })),
+            holidayDates: [],
+            ...hoursStatus,
             distanceKm,
             ratingAvg: s.ratingAvg,
             reviewCount: s.reviewCount,

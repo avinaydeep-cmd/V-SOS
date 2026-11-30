@@ -166,7 +166,7 @@ export interface SOSRequest {
   assignedMechanicName?: string;
   garageDistanceKm: number;
   etaMinutes: number;
-  bikeSosFee: number; // Always ₹50
+  bikeSosFee: number;
   garageBaseFee: number; // ₹250 for first 5 km
   extraKmFee: number; // ₹10 per additional km
   totalGarageFee: number;

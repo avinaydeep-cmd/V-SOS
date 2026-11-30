@@ -154,9 +154,13 @@ function createAuthMockPrisma() {
       return Promise.all(arg);
     },
     _otps: otps,
+    _users: users,
   };
 
-  return mock as unknown as PrismaClient & { _otps: Array<Record<string, unknown>> };
+  return mock as unknown as PrismaClient & {
+    _otps: Array<Record<string, unknown>>;
+    _users: Map<string, Record<string, unknown>>;
+  };
 }
 
 describe('AuthService & Indian Phone Normalization', () => {
@@ -210,5 +214,43 @@ describe('AuthService & Indian Phone Normalization', () => {
 
     // Subsequent attempt with rotated token is ALSO rejected because family was revoked
     await expect(auth.refreshSession(rotated.refreshToken)).rejects.toThrow(/compromised|expired/i);
+  });
+
+  it('removes inactive supervisors from refreshed role and branch claims', async () => {
+    const prisma = createAuthMockPrisma();
+    const auth = new AuthService(prisma);
+    const requested = await auth.requestOtp({ countryCode: '+91', phone: '9121088220' });
+    const signedIn = await auth.verifyOtp({
+      countryCode: '+91',
+      phone: '9121088220',
+      otp: requested.devOtpHint!,
+    });
+    const user = prisma._users.get(signedIn.user.sub)!;
+    user.userRoles = [
+      { role: { code: AuthRoleType.SUPERVISOR }, garageBranchId: null, showroomBranchId: 'branch-supervisor' },
+      { role: { code: AuthRoleType.RIDER }, garageBranchId: null, showroomBranchId: null },
+    ];
+    user.showroomSupervisor = {
+      id: 'supervisor-id',
+      showroomBranchId: 'branch-supervisor',
+      active: true,
+    };
+
+    const active = await auth.refreshSession(signedIn.refreshToken);
+    expect(active.user.role).toBe('SUPERVISOR');
+    expect(active.user.showroomBranchIds).toContain('branch-supervisor');
+    expect(active.user.supervisorId).toBe('supervisor-id');
+
+    user.showroomSupervisor = {
+      id: 'supervisor-id',
+      showroomBranchId: 'branch-supervisor',
+      active: false,
+    };
+
+    const refreshed = await auth.refreshSession(active.refreshToken);
+
+    expect(refreshed.user.role).toBe('RIDER');
+    expect(refreshed.user.showroomBranchIds).not.toContain('branch-supervisor');
+    expect(refreshed.user.supervisorId).toBeUndefined();
   });
 });
