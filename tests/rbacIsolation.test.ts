@@ -21,7 +21,7 @@ describe('Strict RBAC & Branch Scope Isolation across all 5 Roles', () => {
     riderProfile: { count: async () => 12 },
     garageBranch: { findMany: async () => [] },
     showroomBranch: { findMany: async () => [] },
-    sosRequest: { findMany: async () => [] },
+    sosRequest: { findMany: async () => [], count: async () => 0, groupBy: async () => [] },
     serviceBooking: {
       count: async () => 5,
       findUnique: async () => ({

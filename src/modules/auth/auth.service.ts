@@ -97,6 +97,135 @@ export class AuthService {
     };
   }
 
+  async requestPasswordResetOtp(params: { countryCode: string; phone: string; ipAddress?: string }) {
+    const norm = normalizeIndianPhone(params.countryCode, params.phone);
+    const recent = await this.prisma.otpVerification.findFirst({
+      where: {
+        countryCode: norm.cc,
+        phone: norm.local,
+        createdAt: { gte: new Date(Date.now() - env.OTP_RESEND_COOLDOWN_SECONDS * 1000) },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (recent) {
+      throw new AppError(
+        429,
+        'OTP_COOLDOWN',
+        `Please wait ${env.OTP_RESEND_COOLDOWN_SECONDS} seconds before requesting a new OTP.`
+      );
+    }
+
+    const user = await this.prisma.user.findUnique({ where: { phone: norm.full } });
+    const response: {
+      accepted: boolean;
+      expiresInSeconds: number;
+      resendCooldownSeconds: number;
+      devOtpHint?: string;
+    } = {
+      accepted: true,
+      expiresInSeconds: env.OTP_EXPIRY_MINUTES * 60,
+      resendCooldownSeconds: env.OTP_RESEND_COOLDOWN_SECONDS,
+    };
+
+    if (!user || !user.isActive || user.deletedAt) return response;
+
+    const otpCode = String(crypto.randomInt(100000, 999999));
+    const otpHash = hashSecret(`${norm.cc}:${norm.local}:${otpCode}`);
+    const expiresAt = new Date(Date.now() + env.OTP_EXPIRY_MINUTES * 60 * 1000);
+    await this.prisma.otpVerification.create({
+      data: {
+        userId: user.id,
+        countryCode: norm.cc,
+        phone: norm.local,
+        otpHash,
+        maxAttempts: env.OTP_MAX_ATTEMPTS,
+        expiresAt,
+        ipAddress: params.ipAddress,
+      },
+    });
+
+    const smsResult = await sendOtpViaFast2SMS(norm.local, otpCode);
+    return {
+      ...response,
+      devOtpHint:
+        env.OTP_DEV_FALLBACK_ENABLED && smsResult.provider === 'dev_fallback' ? otpCode : undefined,
+    };
+  }
+
+  async resetPasswordWithOtp(params: {
+    countryCode: string;
+    phone: string;
+    otp: string;
+    newPassword: string;
+  }) {
+    const norm = normalizeIndianPhone(params.countryCode, params.phone);
+    if (params.newPassword.length < 6) {
+      throw new AppError(400, 'WEAK_PASSWORD', 'Password must be at least 6 characters.');
+    }
+
+    const record = await this.prisma.otpVerification.findFirst({
+      where: { countryCode: norm.cc, phone: norm.local, usedAt: null },
+      orderBy: { createdAt: 'desc' },
+    });
+    const invalidCode = () =>
+      new AppError(400, 'PASSWORD_RESET_INVALID', 'Invalid or expired code. Request a new OTP.');
+
+    if (!record || record.expiresAt < new Date() || record.attempts >= record.maxAttempts) {
+      throw invalidCode();
+    }
+
+    const expectedHash = hashSecret(`${norm.cc}:${norm.local}:${params.otp.trim()}`);
+    if (!constantTimeHexEquals(expectedHash, record.otpHash)) {
+      await this.prisma.otpVerification.update({
+        where: { id: record.id },
+        data: { attempts: { increment: 1 } },
+      });
+      throw invalidCode();
+    }
+
+    const user = record.userId
+      ? await this.prisma.user.findUnique({
+          where: { id: record.userId },
+          include: { profile: true, userRoles: { include: { role: true } } },
+        })
+      : null;
+    if (!user || user.phone !== norm.full || !user.isActive || user.deletedAt) {
+      throw invalidCode();
+    }
+
+    const passwordHash = await hashPassword(params.newPassword);
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      const consumed = await tx.otpVerification.updateMany({
+        where: { id: record.id, usedAt: null },
+        data: { usedAt: now },
+      });
+      if (consumed.count !== 1) throw invalidCode();
+
+      await tx.user.update({ where: { id: user.id }, data: { passwordHash } });
+      await tx.refreshToken.updateMany({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: now },
+      });
+      await tx.session.updateMany({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: now },
+      });
+    });
+
+    await recordAuditLog(this.prisma, {
+      actorUserId: user.id,
+      actorName: user.profile?.fullName || norm.full,
+      actorRole: user.userRoles[0]?.role.code || 'RIDER',
+      action: 'PASSWORD_RESET',
+      module: 'Auth',
+      entity: norm.full,
+    });
+
+    return { updated: true };
+  }
+
   async verifyOtp(params: {
     countryCode: string;
     phone: string;

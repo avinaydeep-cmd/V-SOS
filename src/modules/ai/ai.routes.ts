@@ -5,12 +5,20 @@ import { AuthedRequest, requireAuth, requireRole } from '../../common/auth.middl
 import { AppError, asyncHandler } from '../../common/errors';
 import { validateRequest } from '../../common/validate';
 import { runAdminAssistantSummary, runBikeDoctorDiagnosis } from '../../integrations/ai.service';
-import { createPresignedReadUrl, createPresignedUploadUrl } from '../../integrations/r2.service';
+import {
+  createPresignedReadUrl,
+  createPresignedUploadUrl,
+  deleteOwnedMarketplaceUpload,
+} from '../../integrations/r2.service';
 
 const PresignUploadSchema = z.object({
   folder: z.string().min(2).max(40),
   mimeType: z.string().min(3).max(60),
   sizeBytes: z.number().int().positive(),
+});
+
+const DeleteMarketplaceUploadSchema = z.object({
+  objectKey: z.string().min(8).max(300),
 });
 
 const BikeDoctorSchema = z.object({
@@ -55,6 +63,16 @@ export function createAiAndUploadsRouter(prisma: PrismaClient): {
       const key = z.string().min(8).parse(req.query.key);
       const url = await createPresignedReadUrl(key);
       res.json({ success: true, data: { url } });
+    })
+  );
+
+  uploadsRouter.delete(
+    '/marketplace-object',
+    requireAuth,
+    validateRequest({ body: DeleteMarketplaceUploadSchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      await deleteOwnedMarketplaceUpload(req.body.objectKey, req.auth!.sub);
+      res.json({ success: true, data: { deleted: true } });
     })
   );
 

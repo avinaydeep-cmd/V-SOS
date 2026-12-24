@@ -38,6 +38,15 @@ const VehicleCreateSchema = z.object({
   isPrimary: z.boolean().default(false),
 });
 
+const VehicleUpdateSchema = z
+  .object({
+    odometerKm: z.number().int().min(0).max(500000).optional(),
+    isPrimary: z.boolean().optional(),
+    reminderDaysInterval: z.number().int().min(30).max(365).optional(),
+    reminderKmInterval: z.number().int().min(500).max(15000).optional(),
+  })
+  .refine((value) => Object.keys(value).length > 0);
+
 export function createRidersRouter(prisma: PrismaClient): Router {
   const router = Router();
   router.use(requireAuth, requireRole('RIDER', 'ADMIN'));
@@ -231,6 +240,7 @@ export function createRidersRouter(prisma: PrismaClient): Router {
 
   router.patch(
     '/vehicles/:id',
+    validateRequest({ body: VehicleUpdateSchema }),
     asyncHandler(async (req: AuthedRequest, res) => {
       const rider = await prisma.riderProfile.findUnique({ where: { userId: req.auth!.sub } });
       if (!rider) throw new AppError(404, 'RIDER_NOT_FOUND', 'Rider profile not found.');
@@ -244,17 +254,51 @@ export function createRidersRouter(prisma: PrismaClient): Router {
         if (req.body.isPrimary === true) {
           await tx.vehicle.updateMany({ where: { riderId: rider.id }, data: { isPrimary: false } });
         }
-        return tx.vehicle.update({
+        const updatedVehicle = await tx.vehicle.update({
           where: { id: existing.id },
           data: {
-            odometerKm: typeof req.body.odometerKm === 'number' ? req.body.odometerKm : undefined,
-            isPrimary: typeof req.body.isPrimary === 'boolean' ? req.body.isPrimary : undefined,
-            reminderDaysInterval:
-              typeof req.body.reminderDaysInterval === 'number' ? req.body.reminderDaysInterval : undefined,
-            reminderKmInterval:
-              typeof req.body.reminderKmInterval === 'number' ? req.body.reminderKmInterval : undefined,
+            odometerKm: req.body.odometerKm,
+            isPrimary: req.body.isPrimary,
+            reminderDaysInterval: req.body.reminderDaysInterval,
+            reminderKmInterval: req.body.reminderKmInterval,
           },
         });
+
+        if (req.body.reminderDaysInterval !== undefined || req.body.reminderKmInterval !== undefined) {
+          const reminderDaysInterval = req.body.reminderDaysInterval ?? existing.reminderDaysInterval;
+          const reminderKmInterval = req.body.reminderKmInterval ?? existing.reminderKmInterval;
+          const dueDate = new Date(
+            (existing.lastServiceDate ?? new Date()).getTime() + reminderDaysInterval * 24 * 60 * 60 * 1000
+          );
+          const dueOdo = existing.lastServiceOdo + reminderKmInterval;
+
+          await tx.maintenanceReminder.deleteMany({
+            where: {
+              vehicleId: existing.id,
+              notifiedAt: null,
+              acknowledged: false,
+            },
+          });
+          await tx.maintenanceReminder.createMany({
+            data: [
+              {
+                vehicleId: existing.id,
+                ruleType: 'DAYS_90',
+                dueCycleKey: dueDate.toISOString().slice(0, 10),
+                dueDate,
+              },
+              {
+                vehicleId: existing.id,
+                ruleType: 'KM_3000',
+                dueCycleKey: String(dueOdo),
+                dueOdoKm: dueOdo,
+              },
+            ],
+            skipDuplicates: true,
+          });
+        }
+
+        return updatedVehicle;
       });
 
       res.json({ success: true, data: { vehicle: updated } });

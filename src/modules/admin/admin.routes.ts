@@ -4,6 +4,7 @@ import {
   ListingModerationStatus,
   PrismaClient,
   RefundStatus,
+  SosStatus,
   VerificationStatus,
 } from '@prisma/client';
 import { Router } from 'express';
@@ -14,6 +15,7 @@ import { AppError, asyncHandler } from '../../common/errors';
 import { validateRequest } from '../../common/validate';
 import { env } from '../../config/env';
 import { dispatchPushNotification } from '../../integrations/fcm.service';
+import { createPresignedReadUrl } from '../../integrations/r2.service';
 import { issueRazorpayRefund } from '../../integrations/razorpay.service';
 import { socketGateway } from '../../realtime/socket.gateway';
 import { hashPassword, normalizeIndianPhone } from '../auth/auth.service';
@@ -74,6 +76,12 @@ const CreateAnnouncementSchema = z.object({
   targetRole: z.nativeEnum(AuthRoleType).optional(),
 });
 
+const AdminRidersQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+  search: z.string().trim().max(100).optional(),
+});
+
 export function createAdminRouter(prisma: PrismaClient): Router {
   const router = Router();
   router.use(requireAuth, requireRole('ADMIN'));
@@ -81,11 +89,19 @@ export function createAdminRouter(prisma: PrismaClient): Router {
   router.get(
     '/overview',
     asyncHandler(async (_req, res) => {
+      const now = new Date();
+      const trendStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 6));
+      const demandStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 29));
       const [
         ridersCount,
         garages,
         showrooms,
         sosRequests,
+        totalSosCount,
+        activeSosCount,
+        failedSosCount,
+        sosTrendRows,
+        demandZoneRows,
         bookingsCount,
         refunds,
         complaints,
@@ -140,6 +156,37 @@ export function createAdminRouter(prisma: PrismaClient): Router {
           orderBy: { createdAt: 'desc' },
           take: 50,
         }),
+        prisma.sosRequest.count(),
+        prisma.sosRequest.count({
+          where: {
+            status: {
+              in: [
+                SosStatus.SEARCHING,
+                SosStatus.OFFERED,
+                SosStatus.ACCEPTED,
+                SosStatus.EN_ROUTE,
+                SosStatus.ARRIVED,
+                SosStatus.INSPECTING,
+                SosStatus.REPAIR_POSSIBLE,
+                SosStatus.TOWING_REQUIRED,
+              ],
+            },
+          },
+        }),
+        prisma.sosRequest.count({
+          where: { status: { in: [SosStatus.FAILED_NO_GARAGE, SosStatus.UNABLE_TO_SERVICE] } },
+        }),
+        prisma.sosRequest.findMany({
+          where: { createdAt: { gte: trendStart, lte: now } },
+          select: { createdAt: true, status: true },
+        }),
+        prisma.sosRequest.groupBy({
+          by: ['area'],
+          where: { createdAt: { gte: demandStart, lte: now } },
+          _count: { area: true },
+          orderBy: { _count: { area: 'desc' } },
+          take: 7,
+        }),
         prisma.serviceBooking.count(),
         prisma.refund.findMany({
           include: {
@@ -169,11 +216,55 @@ export function createAdminRouter(prisma: PrismaClient): Router {
         prisma.announcement.findMany({ where: { active: true }, orderBy: { createdAt: 'desc' }, take: 20 }),
         prisma.marketplaceListing.findMany({
           where: { deletedAt: null },
-          include: { seller: true, category: true, moderation: true },
+          include: {
+            seller: true,
+            category: true,
+            moderation: true,
+            images: { orderBy: { sortOrder: 'asc' } },
+          },
           orderBy: { createdAt: 'desc' },
           take: 50,
         }),
       ]);
+      const listingRecords = await Promise.all(
+        listings.map(async (listing) => ({
+          ...listing,
+          images: await Promise.all(
+            listing.images.map(async (image) => ({
+              id: image.id,
+              url: await createPresignedReadUrl(image.r2ObjectKey),
+              sortOrder: image.sortOrder,
+            }))
+          ),
+        }))
+      );
+      const trendByDate = new Map<string, { requests: number; accepted: number }>();
+      for (let dayOffset = 0; dayOffset < 7; dayOffset += 1) {
+        const date = new Date(trendStart);
+        date.setUTCDate(date.getUTCDate() + dayOffset);
+        trendByDate.set(date.toISOString().slice(0, 10), { requests: 0, accepted: 0 });
+      }
+      const acceptedDispatchStatuses = new Set<SosStatus>([
+        SosStatus.ACCEPTED,
+        SosStatus.EN_ROUTE,
+        SosStatus.ARRIVED,
+        SosStatus.INSPECTING,
+        SosStatus.REPAIR_POSSIBLE,
+        SosStatus.REPAIR_COMPLETED,
+        SosStatus.TOWING_REQUIRED,
+        SosStatus.UNABLE_TO_SERVICE,
+      ]);
+      for (const request of sosTrendRows) {
+        const day = trendByDate.get(request.createdAt.toISOString().slice(0, 10));
+        if (day) {
+          day.requests += 1;
+          if (acceptedDispatchStatuses.has(request.status)) day.accepted += 1;
+        }
+      }
+      const sosTrend = [...trendByDate.entries()].map(([date, counts]) => ({
+        day: new Intl.DateTimeFormat('en', { weekday: 'short', timeZone: 'UTC' }).format(new Date(`${date}T00:00:00Z`)),
+        ...counts,
+      }));
 
       res.json({
         success: true,
@@ -183,11 +274,15 @@ export function createAdminRouter(prisma: PrismaClient): Router {
             garagesCount: garages.length,
             showroomsCount: showrooms.length,
             bookingsCount,
-            activeSosCount: sosRequests.filter((s) =>
-              ['SEARCHING', 'OFFERED', 'ACCEPTED', 'EN_ROUTE', 'ARRIVED', 'INSPECTING'].includes(s.status)
-            ).length,
+            totalSosCount,
+            activeSosCount,
+            failedSosCount,
             pendingRefundsCount: refunds.filter((r) => r.status === RefundStatus.INITIATED).length,
             openComplaintsCount: complaints.filter((c) => c.status !== ComplaintStatus.RESOLVED).length,
+          },
+          analytics: {
+            sosTrend,
+            demandZones: demandZoneRows.map((zone) => ({ area: zone.area, requests: zone._count.area })),
           },
           garages,
           showrooms,
@@ -198,7 +293,105 @@ export function createAdminRouter(prisma: PrismaClient): Router {
           settings,
           auditLogs,
           announcements,
-          listings,
+          listings: listingRecords,
+        },
+      });
+    })
+  );
+
+  router.get(
+    '/riders',
+    validateRequest({ query: AdminRidersQuerySchema }),
+    asyncHandler(async (req, res) => {
+      const { page, limit, search } = AdminRidersQuerySchema.parse(req.query);
+      const where = search
+        ? {
+            user: {
+              is: {
+                OR: [
+                  { phone: { contains: search, mode: 'insensitive' as const } },
+                  { profile: { is: { fullName: { contains: search, mode: 'insensitive' as const } } } },
+                ],
+              },
+            },
+          }
+        : {};
+      const [total, riderProfiles] = await Promise.all([
+        prisma.riderProfile.count({ where }),
+        prisma.riderProfile.findMany({
+          where,
+          include: {
+            user: { select: { phone: true, profile: { select: { fullName: true } } } },
+            addresses: { where: { isDefault: true }, select: { area: true }, take: 1 },
+            vehicles: {
+              where: { deletedAt: null },
+              select: { id: true, brand: { select: { name: true } }, modelName: true, regNumber: true },
+              orderBy: { createdAt: 'desc' },
+              take: 3,
+            },
+            _count: { select: { vehicles: { where: { deletedAt: null } } } },
+          },
+          orderBy: { createdAt: 'desc' },
+          skip: (page - 1) * limit,
+          take: limit,
+        }),
+      ]);
+
+      res.json({
+        success: true,
+        data: {
+          riders: riderProfiles.map((rider) => ({
+            id: rider.id,
+            name: rider.user.profile?.fullName || 'Rider',
+            phone: rider.user.phone,
+            area: rider.addresses[0]?.area || null,
+            createdAt: rider.createdAt,
+            vehicleCount: rider._count.vehicles,
+            vehicles: rider.vehicles.map((vehicle) => ({
+              id: vehicle.id,
+              brand: vehicle.brand.name,
+              model: vehicle.modelName,
+              regNumber: vehicle.regNumber,
+            })),
+          })),
+          page,
+          limit,
+          total,
+          totalPages: Math.ceil(total / limit),
+        },
+      });
+    })
+  );
+
+  router.get(
+    '/staff',
+    asyncHandler(async (_req, res) => {
+      const users = await prisma.user.findMany({
+        where: {
+          deletedAt: null,
+          userRoles: { some: { role: { code: AuthRoleType.ADMIN } } },
+        },
+        select: {
+          id: true,
+          phone: true,
+          isActive: true,
+          profile: { select: { fullName: true, email: true } },
+        },
+        orderBy: { createdAt: 'asc' },
+      });
+
+      res.json({
+        success: true,
+        data: {
+          staff: users.map((user) => ({
+            id: user.id,
+            name: user.profile?.fullName || 'Admin',
+            email: user.profile?.email || '',
+            phone: user.phone,
+            adminRole: 'Admin',
+            active: user.isActive,
+            permissions: [],
+          })),
         },
       });
     })
@@ -650,18 +843,55 @@ export function createAdminRouter(prisma: PrismaClient): Router {
     '/announcements',
     validateRequest({ body: CreateAnnouncementSchema }),
     asyncHandler(async (req: AuthedRequest, res) => {
-      const announcement = await prisma.announcement.create({
-        data: {
-          title: req.body.title,
-          body: req.body.body,
-          targetRole: req.body.targetRole,
-          active: true,
-        },
+      const targetRole = req.body.targetRole as AuthRoleType | undefined;
+      const recipients = targetRole
+        ? await prisma.user.findMany({
+            where: {
+              isActive: true,
+              deletedAt: null,
+              userRoles: { some: { role: { code: targetRole } } },
+            },
+            select: { id: true },
+          })
+        : [];
+      const { announcement, recipientCount } = await prisma.$transaction(async (tx) => {
+        const createdAnnouncement = await tx.announcement.create({
+          data: {
+            title: req.body.title,
+            body: req.body.body,
+            targetRole,
+            active: true,
+          },
+        });
+        let createdNotifications = 0;
+        if (targetRole && recipients.length > 0) {
+          const notificationRows = recipients.map(({ id }) => ({
+            userId: id,
+            targetRole,
+            title: createdAnnouncement.title,
+            message: createdAnnouncement.body,
+            type: 'announcement',
+          }));
+          for (let offset = 0; offset < notificationRows.length; offset += 1000) {
+            const result = await tx.notification.createMany({
+              data: notificationRows.slice(offset, offset + 1000),
+            });
+            createdNotifications += result.count;
+          }
+        }
+        return { announcement: createdAnnouncement, recipientCount: createdNotifications };
       });
-      if (req.body.targetRole) {
-        socketGateway.emitToRole(req.body.targetRole, 'announcement:created', announcement);
-      }
-      res.status(201).json({ success: true, data: { announcement } });
+      await recordAuditLog(prisma, {
+        actorUserId: req.auth!.sub,
+        actorName: req.auth!.name,
+        actorRole: 'ADMIN',
+        action: 'Announcement Broadcast Created',
+        module: 'Announcements',
+        entity: announcement.id,
+        updatedValue: `${announcement.title} (${targetRole || 'ALL'})`,
+      });
+      if (targetRole) socketGateway.emitToRole(targetRole, 'announcement:created', announcement);
+      res.status(201).json({ success: true, data: { announcement, recipientCount } });
     })
   );
 

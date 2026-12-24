@@ -1,8 +1,9 @@
 import { PrismaClient } from '@prisma/client';
-import { Router } from 'express';
+import { Request, Response, Router } from 'express';
 import { z } from 'zod';
 import { AuthedRequest, requireAuth } from '../../common/auth.middleware';
-import { asyncHandler } from '../../common/errors';
+import { AppError, asyncHandler } from '../../common/errors';
+import { env } from '../../config/env';
 import { otpRequestLimiter, otpVerifyLimiter } from '../../common/rateLimit.middleware';
 import { validateRequest } from '../../common/validate';
 import { AuthService } from './auth.service';
@@ -60,9 +61,63 @@ const SetPasswordSchema = z.object({
   newPassword: z.string().min(6).max(128),
 });
 
-const RefreshSchema = z.object({
-  refreshToken: z.string().min(20),
+const PasswordResetSchema = z.object({
+  countryCode: z.string().min(2).max(5).default('+91'),
+  phone: z.string().min(7).max(20),
+  otp: z.string().min(4).max(8),
+  newPassword: z.string().min(6).max(128),
 });
+
+const RefreshSchema = z.object({
+  refreshToken: z.string().min(20).optional(),
+  platform: z.enum(['web', 'android']).optional(),
+});
+
+const REFRESH_COOKIE_NAME = 'bikesos_refresh';
+
+function isNativeOrigin(req: Request): boolean {
+  const origin = req.get('Origin');
+  return !origin || origin === 'capacitor://localhost' || origin === 'https://localhost';
+}
+
+function isNativeRequest(req: Request): boolean {
+  return req.body?.platform === 'android' && isNativeOrigin(req);
+}
+
+function refreshCookieOptions() {
+  const production = env.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    secure: production,
+    sameSite: production ? ('none' as const) : ('lax' as const),
+    path: '/api/v1/auth',
+    maxAge: env.JWT_REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000,
+  };
+}
+
+function refreshTokenFromCookie(req: Request): string | null {
+  const prefix = `${REFRESH_COOKIE_NAME}=`;
+  const pair = req.headers.cookie
+    ?.split(';')
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(prefix));
+  return pair ? pair.slice(prefix.length) || null : null;
+}
+
+function sendSessionTokens(
+  req: Request,
+  res: Response,
+  result: { accessToken: string; refreshToken: string; user: unknown }
+) {
+  if (isNativeRequest(req)) {
+    res.json({ success: true, data: result });
+    return;
+  }
+
+  const { refreshToken, ...data } = result;
+  res.cookie(REFRESH_COOKIE_NAME, refreshToken, refreshCookieOptions());
+  res.json({ success: true, data });
+}
 
 export function createAuthRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -97,7 +152,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
       });
-      res.json({ success: true, data: result });
+      sendSessionTokens(req, res, result);
     })
   );
 
@@ -115,7 +170,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
       });
-      res.json({ success: true, data: result });
+      sendSessionTokens(req, res, result);
     })
   );
 
@@ -134,7 +189,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
       });
-      res.status(201).json({ success: true, data: result });
+      sendSessionTokens(req, res.status(201), result);
     })
   );
 
@@ -161,7 +216,37 @@ export function createAuthRouter(prisma: PrismaClient): Router {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
       });
-      res.status(201).json({ success: true, data: result });
+      sendSessionTokens(req, res.status(201), result);
+    })
+  );
+
+  router.post(
+    '/password/forgot/request',
+    otpRequestLimiter,
+    validateRequest({ body: RequestOtpSchema }),
+    asyncHandler(async (req, res) => {
+      const result = await authService.requestPasswordResetOtp({
+        countryCode: req.body.countryCode,
+        phone: req.body.phone,
+        ipAddress: req.ip,
+      });
+      res.json({ success: true, data: result });
+    })
+  );
+
+  router.post(
+    '/password/forgot/reset',
+    otpVerifyLimiter,
+    validateRequest({ body: PasswordResetSchema }),
+    asyncHandler(async (req, res) => {
+      const result = await authService.resetPasswordWithOtp({
+        countryCode: req.body.countryCode,
+        phone: req.body.phone,
+        otp: req.body.otp,
+        newPassword: req.body.newPassword,
+      });
+      res.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions());
+      res.json({ success: true, data: result });
     })
   );
 
@@ -183,8 +268,25 @@ export function createAuthRouter(prisma: PrismaClient): Router {
     '/refresh',
     validateRequest({ body: RefreshSchema }),
     asyncHandler(async (req, res) => {
-      const result = await authService.refreshSession(req.body.refreshToken);
-      res.json({ success: true, data: result });
+      if (req.get('X-Requested-With') !== 'BikeSOS') {
+        throw new AppError(403, 'CSRF_CHECK_FAILED', 'Missing required request header.');
+      }
+
+      const bodyRefreshToken = req.body.refreshToken as string | undefined;
+      const isNative =
+        isNativeOrigin(req) &&
+        (req.body.platform === 'android' || (!req.body.platform && Boolean(bodyRefreshToken)));
+      const refreshToken = bodyRefreshToken || refreshTokenFromCookie(req);
+      if (!refreshToken) {
+        throw new AppError(401, 'REFRESH_TOKEN_REQUIRED', 'Session expired. Please sign in again.');
+      }
+
+      const result = await authService.refreshSession(refreshToken);
+      if (isNative) {
+        res.json({ success: true, data: result });
+      } else {
+        sendSessionTokens(req, res, result);
+      }
     })
   );
 
@@ -193,6 +295,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
     requireAuth,
     asyncHandler(async (req: AuthedRequest, res) => {
       await authService.logout(req.auth!.sessionId, req.auth!.sub);
+      res.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions());
       res.json({ success: true, data: { loggedOut: true } });
     })
   );

@@ -3,6 +3,7 @@ import { createBackendApp } from './app';
 import { AccessTokenClaims } from './common/auth.middleware';
 import { env, isDatabaseConfigured, isRedisConfigured } from './config/env';
 import { disconnectPrisma, getPrismaClient } from './database/prisma';
+import { startMaintenanceReminderScheduler } from './modules/riders/maintenanceReminder.service';
 import { SosDispatchService } from './modules/sos/sos.service';
 import { closeRedis } from './queues/redis';
 import { closeSosDispatchQueue, initSosDispatchQueue } from './queues/sosDispatch.queue';
@@ -12,6 +13,9 @@ import { createDemoSandboxRouter } from './sandbox/demoRoutes';
 async function startServer() {
   const prisma = getPrismaClient();
   const app = createBackendApp(prisma);
+  const stopMaintenanceReminderScheduler = isDatabaseConfigured()
+    ? startMaintenanceReminderScheduler(prisma)
+    : undefined;
 
   const demoSandboxEnabled =
     env.NODE_ENV !== 'production' && !isDatabaseConfigured() && process.env.ALLOW_DEMO_MODE !== 'false';
@@ -78,6 +82,7 @@ async function startServer() {
   const shutdown = async (signal: string) => {
     console.log(`[SHUTDOWN] Received ${signal}, closing services...`);
     httpServer.close(async () => {
+      if (stopMaintenanceReminderScheduler) await stopMaintenanceReminderScheduler();
       await closeSosDispatchQueue().catch(() => {});
       await closeRedis().catch(() => {});
       await disconnectPrisma().catch(() => {});

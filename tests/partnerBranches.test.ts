@@ -30,7 +30,18 @@ function tokenFor(role: ApiRole, branchId: string) {
 
 describe('partner branch hydration endpoints', () => {
   it('returns garage staff and operating data for the authenticated garage branches', async () => {
-    const findMany = vi.fn().mockResolvedValue([]);
+    const branch = {
+      id: garageBranchId,
+      brandCompatibility: [
+        {
+          id: 'compatibility-id',
+          garageBranchId,
+          brandId: 'brand-id',
+          brand: { id: 'brand-id', name: 'Honda' },
+        },
+      ],
+    };
+    const findMany = vi.fn().mockResolvedValue([branch]);
     const app = createBackendApp({
       garageBranch: { findMany },
     } as unknown as PrismaClient);
@@ -41,14 +52,14 @@ describe('partner branch hydration endpoints', () => {
       .set('Authorization', `Bearer ${token}`);
 
     expect(response.status).toBe(200);
-    expect(response.body.data.branches).toEqual([]);
+    expect(response.body.data.branches[0].brands).toEqual(branch.brandCompatibility);
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: { in: [garageBranchId] }, deletedAt: null },
         include: expect.objectContaining({
           mechanics: { where: { deletedAt: null }, include: { skills: true } },
           services: true,
-          brands: { include: { brand: true } },
+          brandCompatibility: { include: { brand: true } },
           workingHours: true,
           holidays: true,
           capacities: true,

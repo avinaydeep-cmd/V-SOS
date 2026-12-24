@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { env } from '../config/env';
 import { AppError } from '../common/errors';
@@ -91,4 +91,20 @@ export async function createPresignedReadUrl(objectKey: string, expiresInSeconds
     Key: objectKey,
   });
   return getSignedUrl(client, command, { expiresIn: expiresInSeconds });
+}
+
+export async function deleteOwnedMarketplaceUpload(objectKey: string, ownerId: string): Promise<void> {
+  const ownedObjectPattern = new RegExp(
+    `^bikesos/marketplace/${ownerId}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.(jpg|png|webp)$`,
+    'i'
+  );
+  if (!ownedObjectPattern.test(objectKey)) {
+    throw new AppError(403, 'FORBIDDEN_OBJECT_KEY', 'You can only remove your own marketplace uploads.');
+  }
+  await getR2Client().send(
+    new DeleteObjectCommand({
+      Bucket: env.R2_BUCKET_NAME,
+      Key: objectKey,
+    })
+  );
 }

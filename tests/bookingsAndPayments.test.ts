@@ -32,6 +32,8 @@ describe('Concurrent Booking Capacity Guard, Additional Work Approval & Razorpay
   it('blocks booking oversell with 409 SLOT_FULL and enforces owner-only additional work approval', async () => {
     let bookedCount = 2; // Capacity already maxed out (maxCapacity = 2)
     let jobStatus: BookingStatus = BookingStatus.IN_PROGRESS;
+    let bookingEstimate = 650;
+    let approvedWorkItem: Record<string, unknown> | undefined;
     const approvals: Array<Record<string, unknown>> = [];
 
     const mockPrisma = {
@@ -65,7 +67,13 @@ describe('Concurrent Booking Capacity Guard, Additional Work Approval & Razorpay
         findUnique: async () => ({
           id: 'job-1',
           bookingId: '44444444-4444-4444-8444-444444444444',
-          booking: { rider: { userId: '11111111-1111-4111-8111-111111111111' } },
+          booking: {
+            rider: { userId: '11111111-1111-4111-8111-111111111111' },
+            garageBranchId: null,
+            showroomBranchId: '33333333-3333-4333-8333-333333333333',
+            supervisorId: 'sup-1',
+            status: jobStatus,
+          },
           approvals: approvals.filter((a) => a.status === ApprovalStatus.PENDING),
         }),
         update: async ({ data }: { data: { status: BookingStatus } }) => {
@@ -74,7 +82,23 @@ describe('Concurrent Booking Capacity Guard, Additional Work Approval & Razorpay
         },
       },
       serviceBooking: {
-        update: async () => ({}),
+        update: async ({
+          data,
+        }: {
+          data: { status?: BookingStatus; estimatedCostInr?: { increment: number } };
+        }) => {
+          if (data.status) jobStatus = data.status;
+          if (data.estimatedCostInr) bookingEstimate += data.estimatedCostInr.increment;
+          return {};
+        },
+      },
+      bookingStatusHistory: { create: async () => ({}) },
+      jobStatusHistory: { create: async () => ({}) },
+      serviceJobItem: {
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          approvedWorkItem = data;
+          return data;
+        },
       },
       customerApproval: {
         create: async ({ data }: { data: Record<string, unknown> }) => {
@@ -132,6 +156,254 @@ describe('Concurrent Booking Capacity Guard, Additional Work Approval & Razorpay
       .send({ approved: true });
     expect(riderApprove.status).toBe(200);
     expect(riderApprove.body.data.status).toBe(BookingStatus.IN_PROGRESS);
+    expect(bookingEstimate).toBe(2100);
+    expect(approvedWorkItem).toMatchObject({
+      itemType: 'ADDITIONAL_WORK',
+      description: 'Replace worn clutch plate',
+      unitPriceInr: 1450,
+      approved: true,
+    });
+  });
+
+  it('rejects cross-branch booking changes and skips to completed', async () => {
+    let updateCount = 0;
+    const mockPrisma = {
+      serviceBooking: {
+        findUnique: async () => ({
+          id: '44444444-4444-4444-8444-444444444444',
+          garageBranchId: null,
+          showroomBranchId: '33333333-3333-4333-8333-333333333333',
+          supervisorId: 'sup-1',
+          status: BookingStatus.CONFIRMED,
+          serviceJob: { id: 'job-1' },
+          garageBranch: null,
+          showroomBranch: { name: 'Test Showroom' },
+        }),
+        update: async () => {
+          updateCount += 1;
+          return {};
+        },
+      },
+      serviceJob: {
+        updateMany: async () => {
+          updateCount += 1;
+          return { count: 1 };
+        },
+      },
+      bookingStatusHistory: {
+        create: async () => {
+          updateCount += 1;
+          return {};
+        },
+      },
+      jobStatusHistory: { create: async () => ({}) },
+      $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(mockPrisma),
+    } as unknown as PrismaClient;
+    const app = createBackendApp(mockPrisma);
+    const otherSupervisorToken = signAccessToken({
+      sub: '77777777-7777-4777-8777-777777777777',
+      sessionId: 'sess-other',
+      role: 'SUPERVISOR',
+      phone: '+919999999999',
+      name: 'Other Supervisor',
+      garageBranchIds: [],
+      showroomBranchIds: ['33333333-3333-4333-8333-333333333333'],
+      supervisorId: 'sup-other',
+    });
+
+    const crossBranchRes = await request(app)
+      .patch('/api/v1/bookings/44444444-4444-4444-8444-444444444444/status')
+      .set('Authorization', `Bearer ${otherSupervisorToken}`)
+      .send({ status: BookingStatus.INSPECTION });
+    expect(crossBranchRes.status).toBe(403);
+
+    const skippedWorkflowRes = await request(app)
+      .patch('/api/v1/bookings/44444444-4444-4444-8444-444444444444/status')
+      .set('Authorization', `Bearer ${supervisorToken}`)
+      .send({ status: BookingStatus.COMPLETED });
+    expect(skippedWorkflowRes.status).toBe(409);
+    expect(skippedWorkflowRes.body.error.code).toBe('INVALID_BOOKING_STATUS_TRANSITION');
+    expect(updateCount).toBe(0);
+  });
+
+  it('persists branch-verified spare responses and rider ratings for completed bookings', async () => {
+    const spareBookingId = '88888888-8888-4888-8888-888888888888';
+    const ratedBookingId = '99999999-9999-4999-8999-999999999999';
+    let storedSpares: Array<Record<string, unknown>> = [{ partName: 'Brake Pads', response: 'pending' }];
+    let createdRating: Record<string, unknown> | undefined;
+    const mockPrisma = {
+      serviceBooking: {
+        findUnique: async ({ where }: { where: { id: string } }) =>
+          where.id === spareBookingId
+            ? {
+                id: spareBookingId,
+                riderId: 'rp-1',
+                garageBranchId: null,
+                showroomBranchId: '33333333-3333-4333-8333-333333333333',
+                supervisorId: 'sup-1',
+                status: BookingStatus.IN_PROGRESS,
+                sparesRequested: storedSpares,
+              }
+            : {
+                id: ratedBookingId,
+                riderId: 'rp-1',
+                garageBranchId: null,
+                showroomBranchId: '33333333-3333-4333-8333-333333333333',
+                status: BookingStatus.COMPLETED,
+                rider: { userId: '11111111-1111-4111-8111-111111111111' },
+              },
+        update: async ({ data }: { data: { sparesRequested: unknown } }) => {
+          storedSpares = data.sparesRequested as Array<Record<string, unknown>>;
+          return { id: spareBookingId, sparesRequested: storedSpares };
+        },
+      },
+      sparePart: {
+        findFirst: async () => ({ priceInr: 799 }),
+      },
+      rating: {
+        findUnique: async () => null,
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          createdRating = data;
+          return data;
+        },
+      },
+    } as unknown as PrismaClient;
+    const app = createBackendApp(mockPrisma);
+
+    const spareResponse = await request(app)
+      .post(`/api/v1/bookings/${spareBookingId}/spares/respond`)
+      .set('Authorization', `Bearer ${supervisorToken}`)
+      .send({ index: 0, response: 'in_stock' });
+    expect(spareResponse.status).toBe(200);
+    expect(spareResponse.body.data.booking.sparesRequested[0]).toMatchObject({
+      response: 'in_stock',
+      price: 799,
+    });
+
+    const expectedDate = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const orderedResponse = await request(app)
+      .post(`/api/v1/bookings/${spareBookingId}/spares/respond`)
+      .set('Authorization', `Bearer ${supervisorToken}`)
+      .send({ index: 0, response: 'ordered', expectedDate });
+    expect(orderedResponse.status).toBe(200);
+    expect(orderedResponse.body.data.booking.sparesRequested[0]).toMatchObject({
+      response: 'ordered',
+      expectedDate,
+    });
+
+    const ratingResponse = await request(app)
+      .post(`/api/v1/bookings/${ratedBookingId}/rating`)
+      .set('Authorization', `Bearer ${riderToken}`)
+      .send({ score: 4 });
+    expect(ratingResponse.status).toBe(201);
+    expect(createdRating).toMatchObject({
+      sourceType: 'BOOKING',
+      sourceId: ratedBookingId,
+      score: 4,
+    });
+  });
+
+  it('assigns a mechanic only from the booking branch', async () => {
+    const bookingId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    let assignmentCreated: Record<string, unknown> | undefined;
+    let mechanicUpdated: Record<string, unknown> | undefined;
+    const mockPrisma = {
+      serviceJob: {
+        findUnique: async () => ({
+          id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          booking: {
+            id: bookingId,
+            garageBranchId: null,
+            showroomBranchId: '33333333-3333-4333-8333-333333333333',
+            supervisorId: 'sup-1',
+          },
+        }),
+      },
+      showroomMechanic: {
+        updateMany: async ({ data }: { data: Record<string, unknown> }) => {
+          mechanicUpdated = data;
+          return { count: 1 };
+        },
+      },
+      jobAssignment: {
+        findFirst: async () => null,
+        deleteMany: async () => ({ count: 0 }),
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          assignmentCreated = data;
+          return data;
+        },
+      },
+      $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(mockPrisma),
+    } as unknown as PrismaClient;
+    const app = createBackendApp(mockPrisma);
+
+    const response = await request(app)
+      .patch(`/api/v1/bookings/${bookingId}/assign-mechanic`)
+      .set('Authorization', `Bearer ${supervisorToken}`)
+      .send({ mechanicId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' });
+
+    expect(response.status).toBe(200);
+    expect(assignmentCreated).toMatchObject({
+      serviceJobId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      showroomMechanicId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    });
+    expect(mechanicUpdated).toMatchObject({ activeJobs: { increment: 1 }, status: 'BUSY' });
+  });
+
+  it('creates walk-in jobs with the catalog price instead of a client-provided price', async () => {
+    let createdBooking: Record<string, unknown> | undefined;
+    const mockPrisma = {
+      showroomBranch: {
+        findFirst: async () => ({
+          workingHours: [{ openTime: '00:00', closeTime: '23:59', isClosed: false }],
+        }),
+      },
+      showroomService: {
+        findFirst: async () => ({ name: 'Full Service', basePriceInr: 1250, durationMins: 90 }),
+      },
+      showroomCapacity: { findUnique: async () => ({ slotsPerWindow: 3 }) },
+      showroomMechanic: {
+        updateMany: async () => ({ count: 1 }),
+      },
+      bookingCapacity: {
+        upsert: async () => ({ id: 'capacity-1', maxCapacity: 3, bookedCount: 0 }),
+      },
+      bookingSlot: { create: async () => ({ id: 'slot-1' }) },
+      serviceBooking: {
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          createdBooking = data;
+          return { id: 'walk-in-1', code: 'BK-12345', ...data };
+        },
+      },
+      $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(mockPrisma),
+    } as unknown as PrismaClient;
+    const app = createBackendApp(mockPrisma);
+
+    const response = await request(app)
+      .post('/api/v1/bookings')
+      .set('Authorization', `Bearer ${supervisorToken}`)
+      .send({
+        outletType: 'SHOWROOM',
+        outletId: '33333333-3333-4333-8333-333333333333',
+        serviceId: '66666666-6666-4666-8666-666666666666',
+        serviceType: 'Fake service name',
+        problemDescription: 'Walk-in service intake',
+        scheduledDate: new Date().toISOString().slice(0, 10),
+        timeSlot: 'Walk-In',
+        estimatedCostInr: 1,
+        isWalkIn: true,
+        walkInRiderName: 'Walk-in customer',
+        walkInVehicleLabel: 'Honda Activa · TS09AB1234',
+        mechanicId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      });
+
+    expect(response.status).toBe(201);
+    expect(createdBooking).toMatchObject({
+      serviceType: 'Full Service',
+      estimatedCostInr: 1250,
+      isWalkIn: true,
+    });
+    expect(response.body.data.booking.id).toBe('walk-in-1');
   });
 
   it('verifies Razorpay webhook HMAC signatures and deduplicates webhook replays', async () => {

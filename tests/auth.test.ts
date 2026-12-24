@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthRoleType, PrismaClient } from '@prisma/client';
-import { AuthService, normalizeIndianPhone } from '../src/modules/auth/auth.service';
+import { AuthService, normalizeIndianPhone, verifyPassword } from '../src/modules/auth/auth.service';
 import { env } from '../src/config/env';
 
 // Ensure dev fallback is enabled for offline OTP test capture without external Fast2SMS call
@@ -98,10 +98,20 @@ function createAuthMockPrisma() {
         Object.assign(s, data);
         return s;
       },
-      updateMany: async ({ where, data }: { where: { id: string; userId: string }; data: Record<string, unknown> }) => {
+      updateMany: async ({
+        where,
+        data,
+      }: {
+        where: { id?: string; userId?: string; revokedAt?: Date | null };
+        data: Record<string, unknown>;
+      }) => {
         let count = 0;
         for (const s of sessions.values()) {
-          if (s.id === where.id && s.userId === where.userId) {
+          if (
+            (!where.id || s.id === where.id) &&
+            (!where.userId || s.userId === where.userId) &&
+            (where.revokedAt === undefined || s.revokedAt === where.revokedAt)
+          ) {
             Object.assign(s, data);
             count += 1;
           }
@@ -129,12 +139,20 @@ function createAuthMockPrisma() {
           if (rt.id === where.id) Object.assign(rt, data);
         }
       },
-      updateMany: async ({ where, data }: { where: { tokenFamilyId?: string; sessionId?: string }; data: Record<string, unknown> }) => {
+      updateMany: async ({
+        where,
+        data,
+      }: {
+        where: { tokenFamilyId?: string; sessionId?: string; userId?: string; revokedAt?: Date | null };
+        data: Record<string, unknown>;
+      }) => {
         let count = 0;
         for (const rt of refreshTokens.values()) {
           if (
-            (where.tokenFamilyId && rt.tokenFamilyId === where.tokenFamilyId) ||
-            (where.sessionId && rt.sessionId === where.sessionId)
+            (!where.tokenFamilyId || rt.tokenFamilyId === where.tokenFamilyId) &&
+            (!where.sessionId || rt.sessionId === where.sessionId) &&
+            (!where.userId || rt.userId === where.userId) &&
+            (where.revokedAt === undefined || rt.revokedAt === where.revokedAt)
           ) {
             Object.assign(rt, data);
             count += 1;
@@ -252,5 +270,55 @@ describe('AuthService & Indian Phone Normalization', () => {
     expect(refreshed.user.role).toBe('RIDER');
     expect(refreshed.user.showroomBranchIds).not.toContain('branch-supervisor');
     expect(refreshed.user.supervisorId).toBeUndefined();
+  });
+
+  it('resets an existing account password from a single-use OTP and revokes its sessions', async () => {
+    const prisma = createAuthMockPrisma();
+    const auth = new AuthService(prisma);
+    const loginChallenge = await auth.requestOtp({ countryCode: '+91', phone: '9121088220' });
+    const signedIn = await auth.verifyOtp({
+      countryCode: '+91',
+      phone: '9121088220',
+      otp: loginChallenge.devOtpHint!,
+    });
+
+    prisma._otps[0].createdAt = new Date(Date.now() - env.OTP_RESEND_COOLDOWN_SECONDS * 1000 - 1);
+    const resetChallenge = await auth.requestPasswordResetOtp({
+      countryCode: '+91',
+      phone: '9121088220',
+    });
+    expect(resetChallenge.accepted).toBe(true);
+    expect(resetChallenge.devOtpHint).toMatch(/^\d{6}$/);
+
+    const reset = await auth.resetPasswordWithOtp({
+      countryCode: '+91',
+      phone: '9121088220',
+      otp: resetChallenge.devOtpHint!,
+      newPassword: 'new-secure-password',
+    });
+
+    const user = prisma._users.get(signedIn.user.sub)!;
+    expect(reset.updated).toBe(true);
+    expect(await verifyPassword('new-secure-password', String(user.passwordHash))).toBe(true);
+    expect(prisma._otps[1].usedAt).toBeInstanceOf(Date);
+    await expect(auth.refreshSession(signedIn.refreshToken)).rejects.toThrow(/compromised|expired/i);
+  });
+
+  it('does not disclose account existence in password reset requests', async () => {
+    const prisma = createAuthMockPrisma();
+    const auth = new AuthService(prisma);
+
+    const result = await auth.requestPasswordResetOtp({
+      countryCode: '+91',
+      phone: '9000000000',
+    });
+
+    expect(result).toMatchObject({
+      accepted: true,
+      expiresInSeconds: env.OTP_EXPIRY_MINUTES * 60,
+      resendCooldownSeconds: env.OTP_RESEND_COOLDOWN_SECONDS,
+    });
+    expect(result).not.toHaveProperty('devOtpHint');
+    expect(prisma._otps).toHaveLength(0);
   });
 });

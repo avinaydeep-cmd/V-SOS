@@ -148,6 +148,19 @@ enum ListingModerationStatus {
   INACTIVE
 }
 
+enum MarketplaceEnquiryStatus {
+  NEW
+  CONTACTED
+  CLOSED
+}
+
+enum SparePartOrderStatus {
+  HOLD_REQUESTED
+  CONFIRMED
+  DECLINED
+  FULFILLED
+}
+
 // ============================================================================
 // 1. AUTHENTICATION AND ACCESS CONTROL
 // ============================================================================
@@ -163,20 +176,22 @@ model User {
   updatedAt    DateTime  @updatedAt @map("updated_at")
   deletedAt    DateTime? @map("deleted_at")
 
-  profile            UserProfile?
-  userRoles          UserRole[]
-  sessions           Session[]
-  refreshTokens      RefreshToken[]
-  otpVerifications   OtpVerification[]
-  deviceTokens       DeviceToken[]
-  riderProfile       RiderProfile?
-  garageOwner        Garage[]
-  showroomManagers   ShowroomManager[]
-  showroomSupervisor ShowroomSupervisor?
-  sellerProfile      SellerProfile?
-  notifications      Notification[]
-  supportTickets     SupportTicket[]
-  auditLogs          AuditLog[]
+  profile              UserProfile?
+  userRoles            UserRole[]
+  sessions             Session[]
+  refreshTokens        RefreshToken[]
+  otpVerifications     OtpVerification[]
+  deviceTokens         DeviceToken[]
+  riderProfile         RiderProfile?
+  garageOwner          Garage[]
+  showroomManagers     ShowroomManager[]
+  showroomSupervisor   ShowroomSupervisor?
+  sellerProfile        SellerProfile?
+  sparePartCheckouts   SparePartCheckout[]
+  marketplaceEnquiries MarketplaceEnquiry[]
+  notifications        Notification[]
+  supportTickets       SupportTicket[]
+  auditLogs            AuditLog[]
 
   @@index([phone, isActive])
   @@map("users")
@@ -541,6 +556,8 @@ model GarageBranch {
   bookings           ServiceBooking[]
   bookingSlots       BookingSlot[]
   subscriptions      Subscription[]
+  spareParts         SparePart[]
+  spareOrders        SparePartOrder[]
   complaints         Complaint[]
   ratings            Rating[]
 
@@ -715,18 +732,20 @@ model ShowroomBranch {
   updatedAt          DateTime                               @updatedAt @map("updated_at")
   deletedAt          DateTime?                              @map("deleted_at")
 
-  showroom      Showroom              @relation(fields: [showroomId], references: [id], onDelete: Cascade)
-  managers      ShowroomManager[]
-  supervisors   ShowroomSupervisor[]
-  mechanics     ShowroomMechanic[]
-  services      ShowroomService[]
-  workingHours  ShowroomWorkingHour[]
-  capacity      ShowroomCapacity?
-  bookings      ServiceBooking[]
-  bookingSlots  BookingSlot[]
-  subscriptions Subscription[]
-  complaints    Complaint[]
-  ratings       Rating[]
+  showroom        Showroom              @relation(fields: [showroomId], references: [id], onDelete: Cascade)
+  managers        ShowroomManager[]
+  supervisors     ShowroomSupervisor[]
+  mechanics       ShowroomMechanic[]
+  services        ShowroomService[]
+  workingHours    ShowroomWorkingHour[]
+  capacity        ShowroomCapacity?
+  bookings        ServiceBooking[]
+  bookingSlots    BookingSlot[]
+  subscriptions   Subscription[]
+  spareParts      SparePart[]
+  complaints      Complaint[]
+  ratings         Rating[]
+  sparePartOrders SparePartOrder[]
 
   @@map("showroom_branches")
 }
@@ -1176,19 +1195,19 @@ model ServiceInvoiceItem {
 // ============================================================================
 
 model Payment {
-  id                String         @id @default(uuid()) @db.Uuid
-  userId            String         @map("user_id") @db.Uuid
-  purpose           PaymentPurpose
-  referenceId       String         @map("reference_id")
-  subscriptionPlanCode String?     @map("subscription_plan_code")
-  amountInr         Int            @map("amount_inr")
-  currency          String         @default("INR")
-  razorpayOrderId   String?        @unique @map("razorpay_order_id")
-  razorpayPaymentId String?        @unique @map("razorpay_payment_id")
-  status            PaymentStatus  @default(CREATED)
-  idempotencyKey    String         @unique @map("idempotency_key")
-  createdAt         DateTime       @default(now()) @map("created_at")
-  updatedAt         DateTime       @updatedAt @map("updated_at")
+  id                   String         @id @default(uuid()) @db.Uuid
+  userId               String         @map("user_id") @db.Uuid
+  purpose              PaymentPurpose
+  referenceId          String         @map("reference_id")
+  subscriptionPlanCode String?        @map("subscription_plan_code")
+  amountInr            Int            @map("amount_inr")
+  currency             String         @default("INR")
+  razorpayOrderId      String?        @unique @map("razorpay_order_id")
+  razorpayPaymentId    String?        @unique @map("razorpay_payment_id")
+  status               PaymentStatus  @default(CREATED)
+  idempotencyKey       String         @unique @map("idempotency_key")
+  createdAt            DateTime       @default(now()) @map("created_at")
+  updatedAt            DateTime       @updatedAt @map("updated_at")
 
   attempts PaymentAttempt[]
   refunds  Refund[]
@@ -1472,9 +1491,10 @@ model SellerProfile {
   phone      String
   verified   Boolean @default(false)
 
-  user       User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
-  listings   MarketplaceListing[]
-  spareParts SparePart[]
+  user        User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  listings    MarketplaceListing[]
+  spareParts  SparePart[]
+  spareOrders SparePartOrder[]
 
   @@map("seller_profiles")
 }
@@ -1505,6 +1525,7 @@ model MarketplaceListing {
   category   MarketplaceCategory       @relation(fields: [categoryId], references: [id])
   images     MarketplaceListingImage[]
   moderation ListingModeration?
+  enquiries  MarketplaceEnquiry[]
 
   @@index([status, condition, area])
   @@map("marketplace_listings")
@@ -1534,24 +1555,102 @@ model ListingModeration {
   @@map("listing_moderation")
 }
 
+model MarketplaceEnquiry {
+  id          String                   @id @default(uuid()) @db.Uuid
+  listingId   String                   @map("listing_id") @db.Uuid
+  riderUserId String                   @map("rider_user_id") @db.Uuid
+  message     String
+  status      MarketplaceEnquiryStatus @default(NEW)
+  createdAt   DateTime                 @default(now()) @map("created_at")
+  updatedAt   DateTime                 @updatedAt @map("updated_at")
+
+  listing MarketplaceListing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  rider   User               @relation(fields: [riderUserId], references: [id], onDelete: Cascade)
+
+  @@unique([listingId, riderUserId])
+  @@index([listingId, status, createdAt])
+  @@map("marketplace_enquiries")
+}
+
 model SparePart {
   id               String   @id @default(uuid()) @db.Uuid
   sellerProfileId  String   @map("seller_profile_id") @db.Uuid
+  garageBranchId   String?  @map("garage_branch_id") @db.Uuid
+  showroomBranchId String?  @map("showroom_branch_id") @db.Uuid
   name             String
   brand            String
   category         String
   compatibleModels String[] @map("compatible_models")
   priceInr         Int      @map("price_inr")
   stockStatus      String   @map("stock_status")
+  stockQuantity    Int      @default(0) @map("stock_quantity")
+  isActive         Boolean  @default(true) @map("is_active")
   area             String
   imageKey         String?  @map("image_key")
   createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
 
-  seller    SellerProfile       @relation(fields: [sellerProfileId], references: [id])
-  questions SparePartQuestion[]
+  seller         SellerProfile        @relation(fields: [sellerProfileId], references: [id])
+  garageBranch   GarageBranch?        @relation(fields: [garageBranchId], references: [id], onDelete: Cascade)
+  showroomBranch ShowroomBranch?      @relation(fields: [showroomBranchId], references: [id], onDelete: Cascade)
+  questions      SparePartQuestion[]
+  orderItems     SparePartOrderItem[]
 
   @@index([brand, category])
+  @@index([isActive, stockQuantity, garageBranchId, showroomBranchId])
   @@map("spare_parts")
+}
+
+model SparePartCheckout {
+  id             String   @id @default(uuid()) @db.Uuid
+  riderUserId    String   @map("rider_user_id") @db.Uuid
+  idempotencyKey String   @unique @map("idempotency_key")
+  fingerprint    String
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  rider  User             @relation(fields: [riderUserId], references: [id], onDelete: Cascade)
+  orders SparePartOrder[]
+
+  @@index([riderUserId, createdAt])
+  @@map("spare_part_checkouts")
+}
+
+model SparePartOrder {
+  id               String               @id @default(uuid()) @db.Uuid
+  code             String               @unique
+  checkoutId       String               @map("checkout_id") @db.Uuid
+  sellerProfileId  String               @map("seller_profile_id") @db.Uuid
+  garageBranchId   String?              @map("garage_branch_id") @db.Uuid
+  showroomBranchId String?              @map("showroom_branch_id") @db.Uuid
+  status           SparePartOrderStatus @default(HOLD_REQUESTED)
+  totalInr         Int                  @map("total_inr")
+  createdAt        DateTime             @default(now()) @map("created_at")
+  updatedAt        DateTime             @updatedAt @map("updated_at")
+
+  checkout       SparePartCheckout    @relation(fields: [checkoutId], references: [id], onDelete: Cascade)
+  seller         SellerProfile        @relation(fields: [sellerProfileId], references: [id])
+  garageBranch   GarageBranch?        @relation(fields: [garageBranchId], references: [id], onDelete: SetNull)
+  showroomBranch ShowroomBranch?      @relation(fields: [showroomBranchId], references: [id], onDelete: SetNull)
+  items          SparePartOrderItem[]
+
+  @@index([garageBranchId, status])
+  @@index([showroomBranchId, status])
+  @@map("spare_part_orders")
+}
+
+model SparePartOrderItem {
+  id           String @id @default(uuid()) @db.Uuid
+  orderId      String @map("order_id") @db.Uuid
+  sparePartId  String @map("spare_part_id") @db.Uuid
+  partName     String @map("part_name")
+  quantity     Int
+  unitPriceInr Int    @map("unit_price_inr")
+
+  order     SparePartOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  sparePart SparePart      @relation(fields: [sparePartId], references: [id], onDelete: Restrict)
+
+  @@unique([orderId, sparePartId])
+  @@map("spare_part_order_items")
 }
 
 model SparePartQuestion {

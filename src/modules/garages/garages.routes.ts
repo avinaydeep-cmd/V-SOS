@@ -134,12 +134,12 @@ export function createGaragesRouter(prisma: PrismaClient): Router {
     requireAuth,
     requireRole('GARAGE', 'ADMIN'),
     asyncHandler(async (req: AuthedRequest, res) => {
-      const branches = await prisma.garageBranch.findMany({
+      const branchRecords = await prisma.garageBranch.findMany({
         where: { id: { in: req.auth!.garageBranchIds }, deletedAt: null },
         include: {
           mechanics: { where: { deletedAt: null }, include: { skills: true } },
           services: true,
-          brands: { include: { brand: true } },
+          brandCompatibility: { include: { brand: true } },
           workingHours: true,
           holidays: true,
           capacities: true,
@@ -150,6 +150,10 @@ export function createGaragesRouter(prisma: PrismaClient): Router {
           },
         },
       });
+      const branches = branchRecords.map(({ brandCompatibility, ...branch }) => ({
+        ...branch,
+        brands: brandCompatibility,
+      }));
       res.json({ success: true, data: { branches } });
     })
   );
