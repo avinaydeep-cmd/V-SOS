@@ -41,6 +41,7 @@ describe('subscription payment checkout and activation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     env.RAZORPAY_KEY_ID = 'rzp_test_public_key';
+    env.PAYMENT_TEST_MODE = 'false';
   });
 
   it('creates a server-priced order and persists the exact selected plan', async () => {

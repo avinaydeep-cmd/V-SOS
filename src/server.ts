@@ -35,6 +35,7 @@ async function startServer() {
   }
 
   const httpServer = http.createServer(app);
+  let stopSosTimeoutFallback: (() => void) | undefined;
 
   socketGateway.attach(httpServer, {
     async canSubscribeSos(auth: AccessTokenClaims, sosId: string) {
@@ -67,6 +68,39 @@ async function startServer() {
         reason: '30-second acceptance window elapsed',
       });
     });
+  } else if (isDatabaseConfigured()) {
+    const sosService = new SosDispatchService(prisma);
+    let sweepRunning = false;
+    const timer = setInterval(async () => {
+      if (sweepRunning) return;
+      sweepRunning = true;
+      try {
+        const expiredOffers = await prisma.sosRequest.findMany({
+          where: {
+            status: 'OFFERED',
+            offerExpiresAt: { lte: new Date() },
+            currentGarageId: { not: null },
+          },
+          select: { id: true, currentGarageId: true, attemptNumber: true },
+          take: 50,
+        });
+        for (const offer of expiredOffers) {
+          if (!offer.currentGarageId) continue;
+          await sosService.rejectOrTimeoutSos({
+            sosRequestId: offer.id,
+            garageBranchId: offer.currentGarageId,
+            attemptOrder: offer.attemptNumber,
+            outcome: 'TIMED_OUT',
+            reason: '30-second acceptance window elapsed',
+          });
+        }
+      } catch (error) {
+        console.error('[SOS_TIMEOUT_FALLBACK]', error);
+      } finally {
+        sweepRunning = false;
+      }
+    }, 1000);
+    stopSosTimeoutFallback = () => clearInterval(timer);
   }
 
   const listenPort = process.env.NGINX_PORT
@@ -83,6 +117,7 @@ async function startServer() {
     console.log(`[SHUTDOWN] Received ${signal}, closing services...`);
     httpServer.close(async () => {
       if (stopMaintenanceReminderScheduler) await stopMaintenanceReminderScheduler();
+      if (stopSosTimeoutFallback) stopSosTimeoutFallback();
       await closeSosDispatchQueue().catch(() => {});
       await closeRedis().catch(() => {});
       await disconnectPrisma().catch(() => {});

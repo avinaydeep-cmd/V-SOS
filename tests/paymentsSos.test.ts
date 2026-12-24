@@ -36,6 +36,7 @@ describe('SOS payment checkout and verification', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     env.RAZORPAY_KEY_ID = 'rzp_test_public_key';
+    env.PAYMENT_TEST_MODE = 'false';
   });
 
   it('creates a server-priced SOS order and returns reusable checkout details', async () => {

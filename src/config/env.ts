@@ -34,6 +34,7 @@ const EnvSchema = z.object({
   RAZORPAY_KEY_ID: z.string().optional().default(''),
   RAZORPAY_KEY_SECRET: z.string().optional().default(''),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional().default(''),
+  PAYMENT_TEST_MODE: z.enum(['true', 'false']).optional().default('false'),
 
   R2_ACCESS_KEY: z.string().optional().default(''),
   R2_SECRET_KEY: z.string().optional().default(''),

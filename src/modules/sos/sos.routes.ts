@@ -74,7 +74,7 @@ export function createSosRouter(prisma: PrismaClient): Router {
       const auth = req.auth!;
       const active = await prisma.sosRequest.findMany({
         where: {
-          status: { notIn: [SosStatus.REPAIR_COMPLETED, SosStatus.FAILED_NO_GARAGE, SosStatus.CANCELLED] },
+          status: { notIn: [SosStatus.FAILED_NO_GARAGE, SosStatus.CANCELLED] },
           ...(auth.role === 'RIDER'
             ? { rider: { userId: auth.sub } }
             : auth.role === 'GARAGE'

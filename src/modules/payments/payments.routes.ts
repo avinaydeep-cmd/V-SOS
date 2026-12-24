@@ -36,6 +36,10 @@ const VerifyPaymentSchema = z.object({
   razorpaySignature: z.string(),
 });
 
+function paymentTestModeEnabled(): boolean {
+  return env.PAYMENT_TEST_MODE === 'true' && env.NODE_ENV !== 'production';
+}
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 async function authorizeSubscriptionTarget(
@@ -207,6 +211,42 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
           throw new AppError(409, 'IDEMPOTENCY_KEY_REUSED', 'This payment idempotency key belongs to a different request.');
         }
 
+        if (paymentTestModeEnabled()) {
+          const testOrderId = existing.razorpayOrderId || `test_order_${existing.id}`;
+          const testPaymentId = existing.razorpayPaymentId || `test_payment_${existing.id}`;
+          const testCaptured =
+            existing.status === PaymentStatus.CAPTURED
+              ? existing
+              : await prisma.$transaction(async (tx) => {
+                  const captured = await tx.payment.update({
+                    where: { id: existing.id },
+                    data: {
+                      razorpayOrderId: testOrderId,
+                      razorpayPaymentId: testPaymentId,
+                      status: PaymentStatus.CAPTURED,
+                      attempts: { create: { status: PaymentStatus.CAPTURED } },
+                    },
+                  });
+                  if (captured.purpose === PaymentPurpose.SUBSCRIPTION) {
+                    await activateSubscriptionForPayment(tx, captured);
+                  }
+                  return captured;
+                });
+          res.json({
+            success: true,
+            data: {
+              payment: testCaptured,
+              razorpayOrder: {
+                orderId: testOrderId,
+                amountPaise: existing.amountInr * 100,
+                currency: existing.currency,
+                keyId: 'test_mode',
+              },
+            },
+          });
+          return;
+        }
+
         const razorpayOrder =
           existing.razorpayOrderId && env.RAZORPAY_KEY_ID
             ? {
@@ -263,6 +303,45 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
         amountInr = invoice.totalInr;
       }
 
+      if (paymentTestModeEnabled()) {
+        const payment = await prisma.$transaction(async (tx) => {
+          const created = await tx.payment.create({
+            data: {
+              userId: req.auth!.sub,
+              purpose: req.body.purpose,
+              referenceId: req.body.referenceId,
+              subscriptionPlanCode:
+                req.body.purpose === PaymentPurpose.SUBSCRIPTION ? req.body.planCode : null,
+              amountInr,
+              currency: 'INR',
+              razorpayOrderId: `test_order_${req.body.idempotencyKey}`,
+              razorpayPaymentId: `test_payment_${req.body.idempotencyKey}`,
+              status: PaymentStatus.CAPTURED,
+              idempotencyKey: req.body.idempotencyKey,
+              attempts: { create: { status: PaymentStatus.CAPTURED } },
+            },
+          });
+          if (created.purpose === PaymentPurpose.SUBSCRIPTION) {
+            await activateSubscriptionForPayment(tx, created);
+          }
+          return created;
+        });
+
+        res.status(201).json({
+          success: true,
+          data: {
+            payment,
+            razorpayOrder: {
+              orderId: payment.razorpayOrderId,
+              amountPaise: payment.amountInr * 100,
+              currency: payment.currency,
+              keyId: 'test_mode',
+            },
+          },
+        });
+        return;
+      }
+
       const rzpOrder = await createRazorpayOrder({
         amountInr,
         receipt: req.body.idempotencyKey.slice(0, 40),
@@ -299,11 +378,11 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
       if (!payment || payment.userId !== req.auth!.sub) {
         throw new AppError(404, 'PAYMENT_NOT_FOUND', 'Payment record not found.');
       }
-      if (!payment.razorpayOrderId || payment.razorpayOrderId !== req.body.razorpayOrderId) {
+      if (!paymentTestModeEnabled() && (!payment.razorpayOrderId || payment.razorpayOrderId !== req.body.razorpayOrderId)) {
         throw new AppError(400, 'PAYMENT_ORDER_MISMATCH', 'The payment does not match this Razorpay order.');
       }
       if (payment.status === PaymentStatus.CAPTURED) {
-        if (payment.razorpayPaymentId !== req.body.razorpayPaymentId) {
+        if (!paymentTestModeEnabled() && payment.razorpayPaymentId !== req.body.razorpayPaymentId) {
           throw new AppError(409, 'PAYMENT_ALREADY_CAPTURED', 'A different payment was already captured for this order.');
         }
         res.json({ success: true, data: { payment } });
@@ -311,6 +390,30 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
       }
       if (payment.purpose === PaymentPurpose.SUBSCRIPTION && !payment.subscriptionPlanCode) {
         throw new AppError(409, 'SUBSCRIPTION_PLAN_MISSING', 'The payment is not linked to a subscription plan.');
+      }
+
+      if (paymentTestModeEnabled()) {
+        const captured = await prisma.$transaction(async (tx) => {
+          const testOrderId = payment.razorpayOrderId || `test_order_${payment.id}`;
+          const testPaymentId = req.body.razorpayPaymentId?.startsWith('test_payment_')
+            ? req.body.razorpayPaymentId
+            : `test_payment_${payment.id}`;
+          const updated = await tx.payment.update({
+            where: { id: payment.id },
+            data: {
+              razorpayOrderId: testOrderId,
+              razorpayPaymentId: testPaymentId,
+              status: PaymentStatus.CAPTURED,
+              attempts: { create: { status: PaymentStatus.CAPTURED } },
+            },
+          });
+          if (payment.purpose === PaymentPurpose.SUBSCRIPTION) {
+            await activateSubscriptionForPayment(tx, updated);
+          }
+          return updated;
+        });
+        res.json({ success: true, data: { payment: captured } });
+        return;
       }
 
       const valid = verifyRazorpayPaymentSignature({
