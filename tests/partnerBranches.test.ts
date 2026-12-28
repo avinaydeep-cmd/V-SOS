@@ -406,6 +406,7 @@ describe('partner branch hydration endpoints', () => {
     expect(response.body.data.mechanic).toEqual(mechanic);
     expect(create).toHaveBeenCalledWith({
       data: {
+        code: 'BKS-MEC-0001',
         showroomBranchId,
         name: 'Karthik',
         phone: '+919876543210',

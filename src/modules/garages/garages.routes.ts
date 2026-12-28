@@ -5,6 +5,7 @@ import { assertBranchAccess, AuthedRequest, requireAuth, requireRole } from '../
 import { BranchScheduleSchema } from '../../common/branchSchedule';
 import { AppError, asyncHandler } from '../../common/errors';
 import { CreateOutletServiceSchema, UpdateOutletServiceSchema } from '../../common/outletService';
+import { createWithSerial } from '../../common/serial.service';
 import { validateRequest } from '../../common/validate';
 import { SosDispatchService } from '../sos/sos.service';
 
@@ -445,18 +446,32 @@ export function createGaragesRouter(prisma: PrismaClient): Router {
       });
       if (!branch) throw new AppError(404, 'BRANCH_NOT_FOUND', 'Garage branch not found.');
 
-      const mech = await prisma.garageMechanic.create({
-        data: {
-          garageBranchId: branch.id,
-          name: req.body.name,
-          phone: req.body.phone,
-          status: StaffStatus.AVAILABLE,
-          skills: {
-            create: (req.body.skills as string[]).map((skillName) => ({ skillName })),
-          },
+      const mech = await createWithSerial(
+        'MEC',
+        async () => {
+          const latest = await prisma.garageMechanic.findFirst?.({
+            where: { code: { not: null } },
+            orderBy: { code: 'desc' },
+            select: { code: true },
+          });
+          const count = (await prisma.garageMechanic.count?.()) ?? 0;
+          return { code: latest?.code, count };
         },
-        include: { skills: true },
-      });
+        (code) =>
+          prisma.garageMechanic.create({
+            data: {
+              code,
+              garageBranchId: branch.id,
+              name: req.body.name,
+              phone: req.body.phone,
+              status: StaffStatus.AVAILABLE,
+              skills: {
+                create: (req.body.skills as string[]).map((skillName) => ({ skillName })),
+              },
+            },
+            include: { skills: true },
+          })
+      );
       res.status(201).json({ success: true, data: { mechanic: mech } });
     })
   );

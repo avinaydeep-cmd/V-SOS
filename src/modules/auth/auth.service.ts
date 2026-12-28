@@ -541,8 +541,6 @@ export class AuthService {
           data: {
             userId: createdUser.id,
             showroomBranchId: branchId,
-            name: displayName,
-            phone: norm.full,
           },
         });
         await tx.userRole.create({

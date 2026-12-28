@@ -15,6 +15,7 @@ import {
   requireRole,
 } from '../../common/auth.middleware';
 import { AppError, asyncHandler } from '../../common/errors';
+import { createWithSerial } from '../../common/serial.service';
 import { validateRequest } from '../../common/validate';
 import { createPresignedReadUrl } from '../../integrations/r2.service';
 
@@ -464,24 +465,38 @@ export function createMarketplaceRouter(prisma: PrismaClient): Router {
           sellerType: body.branchType === 'GARAGE' ? 'Garage Partner' : 'Showroom Partner',
         },
       });
-      const spare = await prisma.sparePart.create({
-        data: {
-          sellerProfileId: seller.id,
-          garageBranchId: body.branchType === 'GARAGE' ? branch.id : null,
-          showroomBranchId: body.branchType === 'SHOWROOM' ? branch.id : null,
-          name: body.name,
-          brand: body.brand,
-          category: body.category,
-          compatibleModels: body.compatibleModels,
-          priceInr: body.priceInr,
-          stockQuantity: body.stockQuantity,
-          stockStatus: stockStatus(body.stockQuantity),
-          isActive: true,
-          area: branch.area,
-          imageKey: body.imageKey,
+      const spare = await createWithSerial(
+        'SPR',
+        async () => {
+          const latest = await prisma.sparePart.findFirst?.({
+            where: { code: { not: null } },
+            orderBy: { code: 'desc' },
+            select: { code: true },
+          });
+          const count = (await prisma.sparePart.count?.()) ?? 0;
+          return { code: latest?.code, count };
         },
-        include: sparePartInclude,
-      });
+        (code) =>
+          prisma.sparePart.create({
+            data: {
+              code,
+              sellerProfileId: seller.id,
+              garageBranchId: body.branchType === 'GARAGE' ? branch.id : null,
+              showroomBranchId: body.branchType === 'SHOWROOM' ? branch.id : null,
+              name: body.name,
+              brand: body.brand,
+              category: body.category,
+              compatibleModels: body.compatibleModels,
+              priceInr: body.priceInr,
+              stockQuantity: body.stockQuantity,
+              stockStatus: stockStatus(body.stockQuantity),
+              isActive: true,
+              area: branch.area,
+              imageKey: body.imageKey,
+            },
+            include: sparePartInclude,
+          })
+      );
       res.status(201).json({ success: true, data: { spare: serializeSparePart(spare) } });
     })
   );

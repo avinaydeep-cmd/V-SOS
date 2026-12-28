@@ -3,6 +3,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { AuthedRequest, requireAuth, requireRole } from '../../common/auth.middleware';
 import { AppError, asyncHandler } from '../../common/errors';
+import { createWithSerial } from '../../common/serial.service';
 import { validateRequest } from '../../common/validate';
 
 const UpdateProfileSchema = z.object({
@@ -190,24 +191,38 @@ export function createRidersRouter(prisma: PrismaClient): Router {
         if (req.body.isPrimary) {
           await tx.vehicle.updateMany({ where: { riderId: rider.id }, data: { isPrimary: false } });
         }
-        const created = await tx.vehicle.create({
-          data: {
-            riderId: rider.id,
-            brandId: brand.id,
-            modelName: req.body.modelName,
-            category: req.body.category,
-            regNumber: req.body.regNumber.toUpperCase(),
-            year: req.body.year,
-            purchaseDate: req.body.purchaseDate ? new Date(req.body.purchaseDate) : undefined,
-            odometerKm: req.body.odometerKm,
-            lastServiceOdo: req.body.odometerKm,
-            lastServiceDate: new Date(),
-            reminderDaysInterval: req.body.reminderDaysInterval,
-            reminderKmInterval: req.body.reminderKmInterval,
-            isPrimary: req.body.isPrimary,
+        const created = await createWithSerial(
+          'VEH',
+          async () => {
+            const latest = await tx.vehicle.findFirst?.({
+              where: { code: { not: null } },
+              orderBy: { code: 'desc' },
+              select: { code: true },
+            });
+            const count = (await tx.vehicle.count?.()) ?? 0;
+            return { code: latest?.code, count };
           },
-          include: { brand: true },
-        });
+          (code) =>
+            tx.vehicle.create({
+              data: {
+                code,
+                riderId: rider.id,
+                brandId: brand.id,
+                modelName: req.body.modelName,
+                category: req.body.category,
+                regNumber: req.body.regNumber.toUpperCase(),
+                year: req.body.year,
+                purchaseDate: req.body.purchaseDate ? new Date(req.body.purchaseDate) : undefined,
+                odometerKm: req.body.odometerKm,
+                lastServiceOdo: req.body.odometerKm,
+                lastServiceDate: new Date(),
+                reminderDaysInterval: req.body.reminderDaysInterval,
+                reminderKmInterval: req.body.reminderKmInterval,
+                isPrimary: req.body.isPrimary,
+              },
+              include: { brand: true },
+            })
+        );
 
         // Create initial duplicate-safe 90-day & 3,000-km maintenance reminders
         const dueDate = new Date(Date.now() + req.body.reminderDaysInterval * 24 * 60 * 60 * 1000);

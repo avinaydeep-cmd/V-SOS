@@ -344,6 +344,7 @@ model DeviceToken {
 
 model RiderProfile {
   id                  String   @id @default(uuid()) @db.Uuid
+  code                String?  @unique
   userId              String   @unique @map("user_id") @db.Uuid
   trustedContactPhone String?  @map("trusted_contact_phone")
   trustedContactName  String?  @map("trusted_contact_name")
@@ -415,6 +416,7 @@ model VehicleModel {
 
 model Vehicle {
   id                   String          @id @default(uuid()) @db.Uuid
+  code                 String?         @unique
   riderId              String          @map("rider_id") @db.Uuid
   brandId              String          @map("brand_id") @db.Uuid
   modelId              String?         @map("model_id") @db.Uuid
@@ -523,6 +525,7 @@ model Garage {
 
 model GarageBranch {
   id                 String                                 @id @default(uuid()) @db.Uuid
+  code               String?                                @unique
   garageId           String                                 @map("garage_id") @db.Uuid
   name               String
   area               String
@@ -647,6 +650,7 @@ model GarageCapacity {
 
 model GarageMechanic {
   id             String      @id @default(uuid()) @db.Uuid
+  code           String?     @unique
   garageBranchId String      @map("garage_branch_id") @db.Uuid
   name           String
   phone          String
@@ -715,6 +719,7 @@ model Showroom {
 
 model ShowroomBranch {
   id                 String                                 @id @default(uuid()) @db.Uuid
+  code               String?                                @unique
   showroomId         String                                 @map("showroom_id") @db.Uuid
   name               String
   area               String
@@ -765,6 +770,7 @@ model ShowroomManager {
 
 model ShowroomSupervisor {
   id               String    @id @default(uuid()) @db.Uuid
+  code             String?   @unique
   userId           String    @unique @map("user_id") @db.Uuid
   showroomBranchId String    @map("showroom_branch_id") @db.Uuid
   name             String
@@ -788,6 +794,7 @@ model ShowroomSupervisor {
 
 model ShowroomMechanic {
   id               String      @id @default(uuid()) @db.Uuid
+  code             String?     @unique
   showroomBranchId String      @map("showroom_branch_id") @db.Uuid
   name             String
   phone            String
@@ -1574,6 +1581,7 @@ model MarketplaceEnquiry {
 
 model SparePart {
   id               String   @id @default(uuid()) @db.Uuid
+  code             String?  @unique
   sellerProfileId  String   @map("seller_profile_id") @db.Uuid
   garageBranchId   String?  @map("garage_branch_id") @db.Uuid
   showroomBranchId String?  @map("showroom_branch_id") @db.Uuid
@@ -1694,6 +1702,7 @@ model AdminConfiguration {
 
 model AuditLog {
   id            String   @id @default(uuid()) @db.Uuid
+  code          String?  @unique
   actorUserId   String?  @map("actor_user_id") @db.Uuid
   actorName     String   @map("actor_name")
   actorRole     String   @map("actor_role")
@@ -1722,6 +1731,7 @@ model SystemSetting {
 
 model Announcement {
   id         String        @id @default(uuid()) @db.Uuid
+  code       String?       @unique
   title      String
   body       String
   targetRole AuthRoleType? @map("target_role")

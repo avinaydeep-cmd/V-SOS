@@ -73,7 +73,7 @@ describe('admin dynamic data and broadcasts', () => {
     const findMany = vi.fn().mockResolvedValue([
       {
         id: riderId,
-        user: { phone: '+919000000001', profile: { fullName: 'Rider One' } },
+        user: { phone: '+919000000001', isActive: true, profile: { fullName: 'Rider One' } },
         addresses: [{ area: 'Madhapur' }],
         vehicles: [{ id: 'vehicle-1', brand: { name: 'Honda' }, modelName: 'Activa', regNumber: 'TS09AB1234' }],
         _count: { vehicles: 4 },
@@ -201,5 +201,114 @@ describe('admin dynamic data and broadcasts', () => {
         },
       ],
     });
+  });
+
+  it('supports Admin CRUD for garages, subscription plans, staff, and settings', async () => {
+    const branchId = '33333333-3333-4333-8333-333333333333';
+    const planId = '44444444-4444-4444-8444-444444444444';
+    const staffId = '55555555-5555-4555-8555-555555555555';
+
+    const garageBranchUpdate = vi.fn().mockResolvedValue({
+      id: branchId,
+      name: 'Updated Garage',
+      area: 'Kondapur',
+      verificationStatus: 'APPROVED',
+    });
+    const planCreate = vi.fn().mockResolvedValue({
+      id: planId,
+      code: 'GARAGE_TEST_199_MO',
+      name: 'Garage Test',
+      ownerType: 'GARAGE_BRANCH',
+      cadence: 'MONTHLY',
+      priceInr: 199,
+      isActive: true,
+    });
+    const planDeleteUpdate = vi.fn().mockResolvedValue({
+      id: planId,
+      code: 'GARAGE_TEST_199_MO',
+      isActive: false,
+    });
+    const settingDelete = vi.fn().mockResolvedValue({ key: 'promo.banner' });
+    const staffDeleteUpdate = vi.fn().mockResolvedValue({ id: staffId, isActive: false });
+
+    const tx = {
+      garage: {
+        update: vi.fn().mockResolvedValue({}),
+      },
+      garageBranch: {
+        update: garageBranchUpdate,
+      },
+    };
+
+    const app = createBackendApp({
+      garageBranch: {
+        findFirst: vi.fn().mockResolvedValue({
+          id: branchId,
+          garageId: '66666666-6666-4666-8666-666666666666',
+          name: 'Old Garage',
+          area: 'Madhapur',
+          isVerified: true,
+          verificationStatus: 'APPROVED',
+        }),
+        update: garageBranchUpdate,
+      },
+      subscriptionPlan: {
+        findUnique: vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({
+          id: planId,
+          code: 'GARAGE_TEST_199_MO',
+          isActive: true,
+        }),
+        create: planCreate,
+        update: planDeleteUpdate,
+      },
+      systemSetting: {
+        findUnique: vi.fn().mockResolvedValue({ key: 'promo.banner', value: 'true' }),
+        delete: settingDelete,
+      },
+      user: {
+        findFirst: vi.fn().mockResolvedValue({ id: staffId, phone: '+919999988888' }),
+        update: staffDeleteUpdate,
+      },
+      $transaction: vi.fn((cb: (client: typeof tx) => unknown) => cb(tx)),
+      auditLog: { create: vi.fn().mockResolvedValue({}) },
+    } as unknown as PrismaClient);
+
+    const patchGarage = await request(app)
+      .patch(`/api/v1/admin/garages/${branchId}`)
+      .set('Authorization', `Bearer ${adminToken()}`)
+      .send({ name: 'Updated Garage', area: 'Kondapur' });
+    expect(patchGarage.status).toBe(200);
+    expect(patchGarage.body.data.branch.name).toBe('Updated Garage');
+
+    const createPlan = await request(app)
+      .post('/api/v1/admin/subscription-plans')
+      .set('Authorization', `Bearer ${adminToken()}`)
+      .send({
+        code: 'GARAGE_TEST_199_MO',
+        name: 'Garage Test',
+        ownerType: 'GARAGE_BRANCH',
+        cadence: 'MONTHLY',
+        priceInr: 199,
+      });
+    expect(createPlan.status).toBe(201);
+    expect(createPlan.body.data.plan.code).toBe('GARAGE_TEST_199_MO');
+
+    const archivePlan = await request(app)
+      .delete(`/api/v1/admin/subscription-plans/${planId}`)
+      .set('Authorization', `Bearer ${adminToken()}`);
+    expect(archivePlan.status).toBe(200);
+    expect(archivePlan.body.data.plan.isActive).toBe(false);
+
+    const deleteSetting = await request(app)
+      .delete('/api/v1/admin/settings/promo.banner')
+      .set('Authorization', `Bearer ${adminToken()}`);
+    expect(deleteSetting.status).toBe(200);
+    expect(deleteSetting.body.data.deleted).toBe(true);
+
+    const removeStaff = await request(app)
+      .delete(`/api/v1/admin/staff/${staffId}`)
+      .set('Authorization', `Bearer ${adminToken()}`);
+    expect(removeStaff.status).toBe(200);
+    expect(removeStaff.body.data.deleted).toBe(true);
   });
 });

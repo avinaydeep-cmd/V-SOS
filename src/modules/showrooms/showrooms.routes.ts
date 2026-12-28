@@ -5,6 +5,7 @@ import { assertBranchAccess, AuthedRequest, requireAuth, requireRole } from '../
 import { BranchScheduleSchema } from '../../common/branchSchedule';
 import { AppError, asyncHandler } from '../../common/errors';
 import { CreateOutletServiceSchema, UpdateOutletServiceSchema } from '../../common/outletService';
+import { createWithSerial } from '../../common/serial.service';
 import { validateRequest } from '../../common/validate';
 import { hashPassword, normalizeIndianPhone } from '../auth/auth.service';
 
@@ -238,15 +239,29 @@ export function createShowroomsRouter(prisma: PrismaClient): Router {
           }
         }
 
-        const created = await tx.showroomSupervisor.create({
-          data: {
-            userId: targetUserId,
-            showroomBranchId: req.params.branchId,
-            name: req.body.name,
-            phone: norm.full,
-            isExtraSeat: req.body.isExtraSeat,
+        const created = await createWithSerial(
+          'SUP',
+          async () => {
+            const latest = await tx.showroomSupervisor.findFirst?.({
+              where: { code: { not: null } },
+              orderBy: { code: 'desc' },
+              select: { code: true },
+            });
+            const count = (await tx.showroomSupervisor.count?.()) ?? 0;
+            return { code: latest?.code, count };
           },
-        });
+          (code) =>
+            tx.showroomSupervisor.create({
+              data: {
+                code,
+                userId: targetUserId,
+                showroomBranchId: req.params.branchId,
+                name: req.body.name,
+                phone: norm.full,
+                isExtraSeat: req.body.isExtraSeat,
+              },
+            })
+        );
         const supRole = await tx.role.findUnique({ where: { code: 'SUPERVISOR' } });
         if (supRole) {
           await tx.userRole.create({
@@ -307,15 +322,29 @@ export function createShowroomsRouter(prisma: PrismaClient): Router {
         select: { id: true },
       });
       if (!branch) throw new AppError(404, 'BRANCH_NOT_FOUND', 'Showroom branch not found.');
-      const mech = await prisma.showroomMechanic.create({
-        data: {
-          showroomBranchId: branch.id,
-          name: req.body.name,
-          phone: req.body.phone,
-          specialty: req.body.specialty,
-          status: StaffStatus.AVAILABLE,
+      const mech = await createWithSerial(
+        'MEC',
+        async () => {
+          const latest = await prisma.showroomMechanic.findFirst?.({
+            where: { code: { not: null } },
+            orderBy: { code: 'desc' },
+            select: { code: true },
+          });
+          const count = (await prisma.showroomMechanic.count?.()) ?? 0;
+          return { code: latest?.code, count };
         },
-      });
+        (code) =>
+          prisma.showroomMechanic.create({
+            data: {
+              code,
+              showroomBranchId: branch.id,
+              name: req.body.name,
+              phone: req.body.phone,
+              specialty: req.body.specialty,
+              status: StaffStatus.AVAILABLE,
+            },
+          })
+      );
       res.status(201).json({ success: true, data: { mechanic: mech } });
     })
   );
