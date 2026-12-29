@@ -8,48 +8,80 @@ import { otpRequestLimiter, otpVerifyLimiter } from '../../common/rateLimit.midd
 import { validateRequest } from '../../common/validate';
 import { AuthService } from './auth.service';
 
+const PhoneSchema = z
+  .string()
+  .trim()
+  .min(7)
+  .max(20)
+  .regex(/^[+\d\s().-]+$/, 'Enter a valid phone number.');
+const PasswordSchema = z
+  .string()
+  .min(6)
+  .max(128)
+  .refine((value) => value.trim().length > 0, 'Password cannot be blank.');
+const PersonNameSchema = z
+  .string()
+  .trim()
+  .min(2)
+  .max(80)
+  .refine((value) => /\p{L}/u.test(value), 'Enter a valid name.');
+const BusinessNameSchema = z
+  .string()
+  .trim()
+  .min(2)
+  .max(120)
+  .refine((value) => /[\p{L}\p{N}]/u.test(value), 'Enter a valid business name.');
+const AddressSchema = z
+  .string()
+  .trim()
+  .min(4)
+  .max(240)
+  .refine((value) => /[\p{L}\p{N}]/u.test(value), 'Enter a valid address.');
+const OtpSchema = z.string().regex(/^\d{6}$/, 'Enter the 6-digit code.');
+const CountryCodeSchema = z.string().regex(/^\+\d{1,4}$/);
+
 const RequestOtpSchema = z.object({
-  countryCode: z.string().min(2).max(5).default('+91'),
-  phone: z.string().min(7).max(20),
+  countryCode: CountryCodeSchema.default('+91'),
+  phone: PhoneSchema,
 });
 
 const VerifyOtpSchema = z.object({
-  countryCode: z.string().min(2).max(5).default('+91'),
-  phone: z.string().min(7).max(20),
-  otp: z.string().min(4).max(8),
-  fullName: z.string().max(80).optional(),
+  countryCode: CountryCodeSchema.default('+91'),
+  phone: PhoneSchema,
+  otp: OtpSchema,
+  fullName: PersonNameSchema.optional(),
   platform: z.enum(['web', 'android']).optional(),
   deviceName: z.string().max(120).optional(),
 });
 
 const PasswordLoginSchema = z.object({
-  countryCode: z.string().min(2).max(5).default('+91'),
-  phone: z.string().min(7).max(20),
-  password: z.string().min(6).max(128),
+  countryCode: CountryCodeSchema.default('+91'),
+  phone: PhoneSchema,
+  password: PasswordSchema,
   platform: z.enum(['web', 'android']).optional(),
   deviceName: z.string().max(120).optional(),
 });
 
 const PasswordRegisterSchema = z.object({
-  countryCode: z.string().min(2).max(5).default('+91'),
-  phone: z.string().min(7).max(20),
-  password: z.string().min(6).max(128),
-  fullName: z.string().min(2).max(80),
+  countryCode: CountryCodeSchema.default('+91'),
+  phone: PhoneSchema,
+  password: PasswordSchema,
+  fullName: PersonNameSchema,
   platform: z.enum(['web', 'android']).optional(),
   deviceName: z.string().max(120).optional(),
 });
 
 const PartnerRegisterSchema = z.object({
   accountType: z.enum(['GARAGE', 'MANAGER']),
-  countryCode: z.string().min(2).max(5).default('+91'),
-  phone: z.string().min(7).max(20),
-  password: z.string().min(6).max(128),
-  fullName: z.string().min(2).max(80),
-  businessName: z.string().min(2).max(120),
-  branchName: z.string().max(120).optional(),
+  countryCode: CountryCodeSchema.default('+91'),
+  phone: PhoneSchema,
+  password: PasswordSchema,
+  fullName: PersonNameSchema,
+  businessName: BusinessNameSchema,
+  branchName: z.string().trim().max(120).optional(),
   brandName: z.string().max(60).optional(),
-  area: z.string().min(2).max(80),
-  address: z.string().min(4).max(240),
+  area: z.string().trim().min(2).max(80),
+  address: AddressSchema,
   lat: z.number().min(-90).max(90).optional(),
   lng: z.number().min(-180).max(180).optional(),
   platform: z.enum(['web', 'android']).optional(),
@@ -57,15 +89,15 @@ const PartnerRegisterSchema = z.object({
 });
 
 const SetPasswordSchema = z.object({
-  currentPassword: z.string().min(6).max(128).optional(),
-  newPassword: z.string().min(6).max(128),
+  currentPassword: PasswordSchema.optional(),
+  newPassword: PasswordSchema,
 });
 
 const PasswordResetSchema = z.object({
-  countryCode: z.string().min(2).max(5).default('+91'),
-  phone: z.string().min(7).max(20),
-  otp: z.string().min(4).max(8),
-  newPassword: z.string().min(6).max(128),
+  countryCode: CountryCodeSchema.default('+91'),
+  phone: PhoneSchema,
+  otp: OtpSchema,
+  newPassword: PasswordSchema,
 });
 
 const RefreshSchema = z.object({

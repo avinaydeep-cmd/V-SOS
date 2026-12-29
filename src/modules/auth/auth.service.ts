@@ -16,6 +16,9 @@ export function normalizeIndianPhone(countryCode: string, phone: string) {
   const cc = (countryCode || '+91').trim();
   const digits = phone.replace(/\D/g, '');
   const local = cc === '+91' && digits.length > 10 ? digits.slice(-10) : digits;
+  if (cc === '+91' && (local.length !== 10 || !/^[6-9]\d{9}$/.test(local))) {
+    throw new AppError(400, 'INVALID_PHONE', 'Please enter a valid 10-digit Indian mobile number.');
+  }
   if (local.length < 7 || local.length > 15) {
     throw new AppError(400, 'INVALID_PHONE', 'Please enter a valid mobile number.');
   }

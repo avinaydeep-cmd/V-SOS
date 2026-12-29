@@ -193,6 +193,7 @@ describe('AuthService & Indian Phone Normalization', () => {
       full: '+919121088220',
     });
     expect(() => normalizeIndianPhone('+91', '123')).toThrow();
+    expect(() => normalizeIndianPhone('+91', '1234567890')).toThrow(/10-digit Indian mobile number/);
   });
 
   it('hashes OTPs, enforces resend cooldown, rotates refresh tokens, and revokes on token reuse', async () => {
