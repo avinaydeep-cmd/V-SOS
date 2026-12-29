@@ -1,9 +1,15 @@
 import { AuthRoleType, BillingCadence, PrismaClient, SubscriptionOwnerType, VerificationStatus } from '@prisma/client';
+import { hashPassword } from '../src/modules/auth/auth.service';
 
 const prisma = new PrismaClient();
 
 async function main() {
   console.log('Seeding BIKE SOS PostgreSQL baseline...');
+  const adminPassword = process.env.SEED_ADMIN_PASSWORD;
+  if (!adminPassword) {
+    throw new Error('SEED_ADMIN_PASSWORD must be set before seeding the admin account.');
+  }
+  const adminPasswordHash = await hashPassword(adminPassword);
 
   // 1. Roles
   const roleDefs: { code: AuthRoleType; name: string; description: string }[] = [
@@ -148,10 +154,11 @@ async function main() {
   const adminRole = await prisma.role.findUniqueOrThrow({ where: { code: AuthRoleType.ADMIN } });
   const adminUser = await prisma.user.upsert({
     where: { phone: adminPhone },
-    update: {},
+    update: { passwordHash: adminPasswordHash },
     create: {
       countryCode: '+91',
       phone: adminPhone,
+      passwordHash: adminPasswordHash,
       profile: {
         create: { fullName: 'Vinay Deep A.', avatarInitials: 'VD' },
       },

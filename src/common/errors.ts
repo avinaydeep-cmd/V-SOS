@@ -22,6 +22,37 @@ export function asyncHandler(
   };
 }
 
+function getErrorLogDetails(err: unknown): Record<string, string | number> {
+  const details: Record<string, string | number> = {};
+  const fields = ['name', 'message', 'code', 'statusCode'] as const;
+  const addFields = (target: Record<string, unknown>, prefix = '') => {
+    for (const field of fields) {
+      const value = target[field];
+      if (typeof value === 'string' || typeof value === 'number') {
+        details[`${prefix}${field}`] = value;
+      }
+    }
+  };
+
+  if (err instanceof Error) {
+    addFields({ name: err.name, message: err.message });
+  } else if (err && typeof err === 'object') {
+    const errorRecord = err as Record<string, unknown>;
+    addFields(errorRecord);
+    if (errorRecord.error && typeof errorRecord.error === 'object') {
+      const providerError = errorRecord.error as Record<string, unknown>;
+      for (const field of ['code', 'description', 'field', 'source', 'step', 'reason']) {
+        const value = providerError[field];
+        if (typeof value === 'string' || typeof value === 'number') {
+          details[`provider.${field}`] = value;
+        }
+      }
+    }
+  }
+
+  return details;
+}
+
 export function errorHandlerMiddleware(err: unknown, _req: Request, res: Response, _next: NextFunction) {
   if (err instanceof AppError) {
     res.status(err.statusCode).json({
@@ -70,8 +101,8 @@ export function errorHandlerMiddleware(err: unknown, _req: Request, res: Respons
     return;
   }
 
-  // Never leak stack traces, DB URLs, or secrets in responses
-  console.error('[API_ERROR]', err instanceof Error ? err.message : 'Unknown error');
+  // Keep client responses generic; log only allowlisted diagnostic fields, never full provider payloads.
+  console.error('[API_ERROR]', JSON.stringify(getErrorLogDetails(err)));
   res.status(500).json({
     success: false,
     error: {

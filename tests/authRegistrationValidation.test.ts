@@ -33,6 +33,36 @@ afterEach(() => {
 });
 
 describe('registration input validation', () => {
+  it('logs allowlisted details from plain-object provider errors without exposing them in the response', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const app = express();
+    app.get('/provider-error', (_req, _res, next) => {
+      next({
+        statusCode: 401,
+        error: {
+          code: 'BAD_REQUEST_ERROR',
+          description: 'Authentication failed',
+          secret: 'must-not-be-logged',
+        },
+      });
+    });
+    app.use(errorHandlerMiddleware);
+
+    const response = await request(app).get('/provider-error');
+
+    expect(response.status).toBe(500);
+    expect(response.body.error.message).toBe('An unexpected server error occurred. Please try again.');
+    expect(errorLog).toHaveBeenCalledWith(
+      '[API_ERROR]',
+      JSON.stringify({
+        statusCode: 401,
+        'provider.code': 'BAD_REQUEST_ERROR',
+        'provider.description': 'Authentication failed',
+      })
+    );
+    expect(errorLog.mock.calls[0][1]).not.toContain('must-not-be-logged');
+  });
+
   it('rejects invalid phone characters and whitespace-only rider names', async () => {
     const register = vi
       .spyOn(AuthService.prototype, 'registerWithPassword')
