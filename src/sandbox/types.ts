@@ -133,7 +133,7 @@ export type SOSStatus =
   | 'failed_no_garage'
   | 'cancelled';
 
-export type RefundStatus = 'none' | 'initiated' | 'processing' | 'refunded' | 'failed_support';
+export type RefundStatus = 'none' | 'initiated' | 'processing' | 'refunded' | 'rejected' | 'failed';
 
 export interface SOSTimelineEvent {
   time: string;
@@ -299,6 +299,12 @@ export interface RefundRecord {
   status: RefundStatus;
   paymentRef: string;
   createdAt: string;
+  requestedAt?: string;
+  requestNote?: string;
+  reviewedAt?: string;
+  reviewerName?: string;
+  reviewNote?: string;
+  failureReason?: string;
 }
 
 export interface Complaint {

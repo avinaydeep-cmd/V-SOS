@@ -3,6 +3,7 @@ import {
   BillingCadence,
   ComplaintStatus,
   ListingModerationStatus,
+  PaymentStatus,
   PrismaClient,
   RefundStatus,
   SosStatus,
@@ -37,10 +38,20 @@ const ModerateListingSchema = z.object({
   note: z.string().max(400).optional(),
 });
 
-const UpdateRefundSchema = z.object({
-  status: z.nativeEnum(RefundStatus),
-  note: z.string().max(400).optional(),
-});
+const UpdateRefundSchema = z
+  .object({
+    status: z.enum([RefundStatus.APPROVED, RefundStatus.REJECTED]),
+    note: z.string().trim().min(3).max(400).optional(),
+  })
+  .superRefine((value, context) => {
+    if (value.status === RefundStatus.REJECTED && !value.note) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['note'],
+        message: 'A reason is required when rejecting a refund request.',
+      });
+    }
+  });
 
 const ResolveComplaintSchema = z.object({
   finalStatus: z.nativeEnum(ComplaintStatus),
@@ -283,6 +294,8 @@ export function createAdminRouter(prisma: PrismaClient): Router {
           include: {
             payment: true,
             transactions: true,
+            requestedBy: { include: { profile: true } },
+            reviewedBy: { include: { profile: true } },
             sosRefund: {
               include: {
                 sosRequest: {
@@ -1095,7 +1108,19 @@ export function createAdminRouter(prisma: PrismaClient): Router {
     '/refunds',
     asyncHandler(async (_req, res) => {
       const refunds = await prisma.refund.findMany({
-        include: { payment: true, transactions: true, sosRefund: true },
+        include: {
+          payment: true,
+          transactions: true,
+          requestedBy: { include: { profile: true } },
+          reviewedBy: { include: { profile: true } },
+          sosRefund: {
+            include: {
+              sosRequest: {
+                include: { rider: { include: { user: { include: { profile: true } } } } },
+              },
+            },
+          },
+        },
         orderBy: { createdAt: 'desc' },
       });
       res.json({ success: true, data: { refunds } });
@@ -1111,58 +1136,159 @@ export function createAdminRouter(prisma: PrismaClient): Router {
         include: { payment: true, sosRefund: true },
       });
       if (!refund) throw new AppError(404, 'REFUND_NOT_FOUND', 'Refund record not found.');
-
       const nextStatus = req.body.status as RefundStatus;
-      let rzpRefundId: string | undefined;
+      if (refund.status !== RefundStatus.INITIATED) {
+        throw new AppError(409, 'REFUND_NOT_REVIEWABLE', 'Only a pending rider refund request can be reviewed.');
+      }
+
+      if (nextStatus === RefundStatus.REJECTED) {
+        const updated = await prisma.$transaction(async (tx) => {
+          const claim = await tx.refund.updateMany({
+            where: { id: refund.id, status: RefundStatus.INITIATED },
+            data: {
+              status: RefundStatus.REJECTED,
+              reviewedAt: new Date(),
+              reviewedByUserId: req.auth!.sub,
+              reviewNote: req.body.note,
+            },
+          });
+          if (claim.count !== 1) {
+            throw new AppError(409, 'REFUND_NOT_REVIEWABLE', 'This refund request has already been reviewed.');
+          }
+          await tx.sosRefund.updateMany({
+            where: { refundId: refund.id },
+            data: { status: RefundStatus.REJECTED },
+          });
+          return tx.refund.findUniqueOrThrow({
+            where: { id: refund.id },
+            include: {
+              requestedBy: { include: { profile: true } },
+              reviewedBy: { include: { profile: true } },
+            },
+          });
+        });
+
+        await recordAuditLog(prisma, {
+          actorUserId: req.auth!.sub,
+          actorName: req.auth!.name,
+          actorRole: 'ADMIN',
+          action: 'Refund Request Rejected',
+          module: 'Refunds',
+          entity: refund.code,
+          previousValue: refund.status,
+          updatedValue: RefundStatus.REJECTED,
+        });
+
+        res.json({ success: true, data: { refund: updated } });
+        return;
+      }
 
       if (
-        nextStatus === RefundStatus.PROCESSED &&
-        refund.payment?.razorpayPaymentId &&
-        env.RAZORPAY_KEY_ID &&
-        env.RAZORPAY_KEY_SECRET
+        !refund.payment?.razorpayPaymentId ||
+        refund.payment.status !== PaymentStatus.CAPTURED ||
+        refund.amountInr !== refund.payment.amountInr
       ) {
-        const gatewayRes = await issueRazorpayRefund(refund.payment.razorpayPaymentId, refund.amountInr, {
+        throw new AppError(409, 'REFUND_PAYMENT_NOT_READY', 'A captured Razorpay payment is required to approve this refund.');
+      }
+      if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) {
+        throw new AppError(503, 'RAZORPAY_UNCONFIGURED', 'Razorpay credentials are not configured.');
+      }
+
+      await prisma.$transaction(async (tx) => {
+        const claim = await tx.refund.updateMany({
+          where: { id: refund.id, status: RefundStatus.INITIATED },
+          data: {
+            status: RefundStatus.APPROVED,
+            reviewedAt: new Date(),
+            reviewedByUserId: req.auth!.sub,
+            reviewNote: req.body.note || null,
+          },
+        });
+        if (claim.count !== 1) {
+          throw new AppError(409, 'REFUND_NOT_REVIEWABLE', 'This refund request has already been reviewed.');
+        }
+        await tx.sosRefund.updateMany({
+          where: { refundId: refund.id },
+          data: { status: RefundStatus.APPROVED },
+        });
+      });
+
+      let gatewayRes;
+      try {
+        gatewayRes = await issueRazorpayRefund(refund.payment.razorpayPaymentId, refund.amountInr, {
           refundCode: refund.code,
           reason: refund.reason,
         });
-        rzpRefundId = gatewayRes.id;
-      }
-
-      const updated = await prisma.$transaction(async (tx) => {
-        const ref = await tx.refund.update({
-          where: { id: refund.id },
-          data: { status: nextStatus },
-        });
-        await tx.sosRefund.updateMany({
-          where: { refundId: refund.id },
-          data: { status: nextStatus },
-        });
-        if (nextStatus === RefundStatus.APPROVED || nextStatus === RefundStatus.PROCESSED) {
+      } catch (error) {
+        const failureReason = error instanceof Error ? error.message : 'Razorpay refund request failed.';
+        await prisma.$transaction(async (tx) => {
+          await tx.refund.update({
+            where: { id: refund.id },
+            data: { status: RefundStatus.FAILED, failureReason },
+          });
+          await tx.sosRefund.updateMany({
+            where: { refundId: refund.id },
+            data: { status: RefundStatus.FAILED },
+          });
           await tx.refundTransaction.create({
             data: {
               refundId: refund.id,
-              razorpayRefundId: rzpRefundId,
-              status: nextStatus,
+              status: RefundStatus.FAILED,
               amountInr: refund.amountInr,
-              processedAt: nextStatus === RefundStatus.PROCESSED ? new Date() : undefined,
+            },
+          });
+        });
+        await recordAuditLog(prisma, {
+          actorUserId: req.auth!.sub,
+          actorName: req.auth!.name,
+          actorRole: 'ADMIN',
+          action: 'Refund Provider Request Failed',
+          module: 'Refunds',
+          entity: refund.code,
+          previousValue: RefundStatus.APPROVED,
+          updatedValue: RefundStatus.FAILED,
+        });
+        throw new AppError(502, 'REFUND_PROVIDER_FAILED', 'Razorpay could not process the refund request.');
+      }
+
+      const updated = await prisma.$transaction(async (tx) => {
+        const existingTransaction = await tx.refundTransaction.findUnique({
+          where: { razorpayRefundId: gatewayRes.id },
+        });
+        if (existingTransaction && existingTransaction.refundId !== refund.id) {
+          throw new AppError(409, 'REFUND_PROVIDER_REFERENCE_CONFLICT', 'Razorpay refund reference is already linked.');
+        }
+        if (!existingTransaction) {
+          await tx.refundTransaction.create({
+            data: {
+              refundId: refund.id,
+              razorpayRefundId: gatewayRes.id,
+              status: RefundStatus.APPROVED,
+              amountInr: refund.amountInr,
             },
           });
         }
-        return ref;
+        return tx.refund.findUniqueOrThrow({
+          where: { id: refund.id },
+          include: {
+            requestedBy: { include: { profile: true } },
+            reviewedBy: { include: { profile: true } },
+          },
+        });
       });
 
       await recordAuditLog(prisma, {
         actorUserId: req.auth!.sub,
         actorName: req.auth!.name,
         actorRole: 'ADMIN',
-        action: `Refund Status -> ${nextStatus}`,
+        action: 'Refund Request Approved',
         module: 'Refunds',
         entity: refund.code,
         previousValue: refund.status,
-        updatedValue: nextStatus,
+        updatedValue: RefundStatus.APPROVED,
       });
 
-      res.json({ success: true, data: { refund: updated, razorpayRefundId: rzpRefundId } });
+      res.json({ success: true, data: { refund: updated, razorpayRefundId: gatewayRes.id } });
     })
   );
 

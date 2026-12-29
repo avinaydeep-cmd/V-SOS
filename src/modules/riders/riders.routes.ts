@@ -1,4 +1,12 @@
-import { PrismaClient, VehicleCategory } from '@prisma/client';
+import {
+  PaymentPurpose,
+  PaymentStatus,
+  PrismaClient,
+  Refund,
+  RefundStatus,
+  SosStatus,
+  VehicleCategory,
+} from '@prisma/client';
 import { Router } from 'express';
 import { z } from 'zod';
 import { AuthedRequest, requireAuth, requireRole } from '../../common/auth.middleware';
@@ -25,6 +33,10 @@ const AddressSchema = z.object({
 });
 
 const UpdateAddressSchema = AddressSchema.partial().refine((value) => Object.keys(value).length > 0);
+
+const RefundRequestSchema = z.object({
+  requestNote: z.string().trim().max(400).optional(),
+});
 
 const VehicleCreateSchema = z.object({
   brandName: z.string().min(2).max(60),
@@ -68,6 +80,200 @@ export function createRidersRouter(prisma: PrismaClient): Router {
         },
       });
       res.json({ success: true, data: { profile } });
+    })
+  );
+
+  router.get(
+    '/me/refunds',
+    requireRole('RIDER'),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const rider = await prisma.riderProfile.findUnique({
+        where: { userId: req.auth!.sub },
+        include: { user: { include: { profile: true } } },
+      });
+      if (!rider) throw new AppError(404, 'RIDER_NOT_FOUND', 'Rider profile not found.');
+
+      const refundEligibilityRecords = await prisma.sosRefund.findMany({
+        where: { sosRequest: { riderId: rider.id } },
+        include: {
+          sosRequest: { select: { id: true, code: true, status: true } },
+          refund: {
+            include: {
+              payment: true,
+              requestedBy: { include: { profile: true } },
+              reviewedBy: { include: { profile: true } },
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      const eligibilityReasons: Record<string, string> = {
+        ELIGIBLE_NO_GARAGE_ACCEPTED: 'No eligible garage accepted the SOS request.',
+        ELIGIBLE_UNABLE_TO_SERVICE_ONSITE: 'The mechanic could not service the bike on-site.',
+      };
+
+      res.json({
+        success: true,
+        data: {
+          refunds: refundEligibilityRecords.map((record) => ({
+            id: record.refund?.id || record.id,
+            refundId: record.refund?.id || null,
+            code: record.refund?.code || null,
+            sosRequestId: record.sosRequest.id,
+            sosCode: record.sosRequest.code,
+            riderId: rider.id,
+            riderName: rider.user.profile?.fullName || req.auth!.name,
+            amountInr: record.refund?.amountInr ?? record.amountInr,
+            reason: record.refund?.reason || eligibilityReasons[record.eligibility] || record.eligibility,
+            eligibility: record.eligibility,
+            status: record.refund?.status || record.status,
+            paymentRef: record.refund?.code || '',
+            createdAt: record.refund?.createdAt || record.createdAt,
+            requestedAt: record.refund?.requestedAt || null,
+            requestNote: record.refund?.requestNote || null,
+            reviewedAt: record.refund?.reviewedAt || null,
+            reviewerName: record.refund?.reviewedBy?.profile?.fullName || null,
+            reviewNote: record.refund?.reviewNote || null,
+            failureReason: record.refund?.failureReason || null,
+          })),
+        },
+      });
+    })
+  );
+
+  router.post(
+    '/me/refunds/:sosRequestId/request',
+    requireRole('RIDER'),
+    validateRequest({ body: RefundRequestSchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const sosRequestId = z.string().uuid().parse(req.params.sosRequestId);
+      const result = await prisma.$transaction(async (tx) => {
+        const rider = await tx.riderProfile.findUnique({ where: { userId: req.auth!.sub } });
+        if (!rider) throw new AppError(404, 'RIDER_NOT_FOUND', 'Rider profile not found.');
+
+        const sos = await tx.sosRequest.findFirst({
+          where: { id: sosRequestId, riderId: rider.id },
+          include: { sosRefund: { include: { refund: true } } },
+        });
+        if (!sos) throw new AppError(404, 'SOS_NOT_FOUND', 'Eligible SOS request not found.');
+        if (
+          (sos.status !== SosStatus.FAILED_NO_GARAGE && sos.status !== SosStatus.UNABLE_TO_SERVICE) ||
+          !sos.bikeSosFeePaid ||
+          !sos.sosRefund ||
+          !['ELIGIBLE_NO_GARAGE_ACCEPTED', 'ELIGIBLE_UNABLE_TO_SERVICE_ONSITE'].includes(
+            sos.sosRefund.eligibility
+          )
+        ) {
+          throw new AppError(409, 'REFUND_NOT_ELIGIBLE', 'This SOS request is not eligible for a refund.');
+        }
+
+        const existingRefund = sos.sosRefund.refund;
+        if (existingRefund?.requestedAt) {
+          return { refund: existingRefund, alreadyRequested: true };
+        }
+        if (sos.sosRefund.status !== RefundStatus.NONE) {
+          throw new AppError(409, 'REFUND_NOT_REQUESTABLE', 'This SOS refund is already being reviewed or resolved.');
+        }
+
+        const capturedPayment = await tx.payment.findFirst({
+          where: {
+            purpose: PaymentPurpose.SOS_FEE,
+            referenceId: sos.idempotencyKey,
+            status: PaymentStatus.CAPTURED,
+          },
+          select: { id: true, userId: true, amountInr: true },
+        });
+        if (
+          !capturedPayment ||
+          capturedPayment.userId !== req.auth!.sub ||
+          capturedPayment.amountInr !== sos.sosRefund.amountInr
+        ) {
+          throw new AppError(409, 'REFUND_PAYMENT_NOT_FOUND', 'The captured SOS fee could not be verified.');
+        }
+
+        const claim = await tx.sosRefund.updateMany({
+          where: { id: sos.sosRefund.id, status: RefundStatus.NONE },
+          data: { status: RefundStatus.INITIATED },
+        });
+        if (claim.count !== 1) {
+          const current = await tx.sosRefund.findUnique({
+            where: { id: sos.sosRefund.id },
+            include: { refund: true },
+          });
+          if (current?.refund?.requestedAt) {
+            return { refund: current.refund, alreadyRequested: true };
+          }
+          throw new AppError(409, 'REFUND_ALREADY_REQUESTED', 'This SOS refund request has already been submitted.');
+        }
+
+        let refund: Refund;
+        if (existingRefund) {
+          const updated = await tx.refund.updateMany({
+            where: {
+              id: existingRefund.id,
+              status: RefundStatus.NONE,
+              requestedAt: null,
+            },
+            data: {
+              status: RefundStatus.INITIATED,
+              requestedAt: new Date(),
+              requestedByUserId: req.auth!.sub,
+              requestNote: req.body.requestNote || null,
+              failureReason: null,
+            },
+          });
+          if (updated.count !== 1) {
+            throw new AppError(409, 'REFUND_ALREADY_REQUESTED', 'This SOS refund request has already been submitted.');
+          }
+          refund = await tx.refund.findUniqueOrThrow({ where: { id: existingRefund.id } });
+        } else {
+          const reason =
+            sos.sosRefund.eligibility === 'ELIGIBLE_NO_GARAGE_ACCEPTED'
+              ? 'No eligible garage accepted the SOS request.'
+              : 'The mechanic could not service the bike on-site.';
+          refund = await createWithSerial(
+            'REF',
+            async () => {
+              const [latest, count] = await Promise.all([
+                tx.refund.findFirst({
+                  where: { code: { not: null } },
+                  orderBy: { code: 'desc' },
+                  select: { code: true },
+                }),
+                tx.refund.count(),
+              ]);
+              return { code: latest?.code, count };
+            },
+            (code) =>
+              tx.refund.create({
+                data: {
+                  code,
+                  paymentId: capturedPayment.id,
+                  riderId: rider.id,
+                  amountInr: sos.sosRefund!.amountInr,
+                  reason,
+                  status: RefundStatus.INITIATED,
+                  requestedAt: new Date(),
+                  requestedByUserId: req.auth!.sub,
+                  requestNote: req.body.requestNote || null,
+                },
+              })
+          );
+        }
+
+        await tx.sosRefund.update({
+          where: { id: sos.sosRefund.id },
+          data: { refundId: refund.id, status: RefundStatus.INITIATED },
+        });
+
+        return { refund, alreadyRequested: false };
+      });
+
+      res.status(result.alreadyRequested ? 200 : 201).json({
+        success: true,
+        data: { refund: result.refund, alreadyRequested: result.alreadyRequested },
+      });
     })
   );
 

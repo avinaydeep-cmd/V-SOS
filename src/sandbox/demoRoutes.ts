@@ -581,7 +581,7 @@ export function createDemoSandboxRouter(): Router {
         amount: 50,
         reason: 'No SOS-enabled garage online.',
         eligibility: 'Eligible — No Garage Accepted',
-        status: 'initiated',
+        status: 'none',
         paymentRef: `UPI-${Date.now().toString().slice(-6)}`,
         createdAt: nowDateTimeStr(),
       };
@@ -640,14 +640,126 @@ export function createDemoSandboxRouter(): Router {
       sos.countdownSeconds = 0;
     } else {
       sos.status = 'failed_no_garage';
+      if (!db.refunds.some((refund) => refund.sosRequestId === sos.id)) {
+        db.refunds.unshift({
+          id: `REF-${Math.floor(300 + Math.random() * 699)}`,
+          sosRequestId: sos.id,
+          riderId: sos.riderId,
+          riderName: sos.riderName,
+          amount: sos.bikeSosFee,
+          reason: 'All eligible garages declined or timed out.',
+          eligibility: 'Eligible — No Garage Accepted',
+          status: 'none',
+          paymentRef: '',
+          createdAt: nowDateTimeStr(),
+        });
+        sos.refundStatus = 'none';
+        sos.refundReason = 'All eligible garages declined or timed out.';
+      }
     }
     saveDatabase(db);
     res.json({ ok: true });
   });
 
+  router.post('/ecosystem/refunds/:sosRequestId/request', requireDemoAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user;
+    if (!user || user.role !== 'rider') {
+      res.status(403).json({ error: 'Only the SOS rider can request this refund.' });
+      return;
+    }
+
+    const refund = db.refunds.find(
+      (item) =>
+        item.sosRequestId === req.params.sosRequestId &&
+        (item.riderId === user.id || item.riderId === 'rider-1')
+    );
+    if (!refund) {
+      res.status(404).json({ error: 'Eligible SOS refund record not found.' });
+      return;
+    }
+    const sos = db.sosRequests.find((item) => item.id === refund.sosRequestId);
+    const eligibleReason =
+      refund.eligibility === 'Eligible — No Garage Accepted' ||
+      refund.eligibility === 'Eligible — Unable to Service On-Site';
+    const eligibleSos =
+      !sos ||
+      (sos.bikeSosFeePaid &&
+        (sos.status === 'failed_no_garage' || sos.status === 'unable_to_service'));
+    if (!eligibleReason || !eligibleSos || refund.amount <= 0) {
+      res.status(409).json({ error: 'This SOS request is not eligible for a refund.' });
+      return;
+    }
+    if (refund.requestedAt) {
+      res.json({ refund, alreadyRequested: true });
+      return;
+    }
+    if (refund.status !== 'none') {
+      res.status(409).json({ error: 'This refund request is already being reviewed or resolved.' });
+      return;
+    }
+
+    refund.status = 'initiated';
+    refund.requestedAt = new Date().toISOString();
+    refund.requestNote = String(req.body?.requestNote || '').trim().slice(0, 400) || undefined;
+    if (sos) sos.refundStatus = 'initiated';
+    saveDatabase(db);
+    res.status(201).json({ refund, alreadyRequested: false });
+  });
+
+  router.patch('/ecosystem/refunds/:refundId/review', requireDemoAuth, (req: AuthenticatedRequest, res) => {
+    if (!req.user || req.user.role !== 'admin') {
+      res.status(403).json({ error: 'Super Admin access required.' });
+      return;
+    }
+
+    const refund = db.refunds.find((item) => item.id === req.params.refundId);
+    const status = req.body?.status;
+    const note = String(req.body?.note || '').trim();
+    if (!refund) {
+      res.status(404).json({ error: 'Refund record not found.' });
+      return;
+    }
+    if (refund.status !== 'initiated' || (status !== 'APPROVED' && status !== 'REJECTED')) {
+      res.status(409).json({ error: 'Only a pending refund request can be reviewed.' });
+      return;
+    }
+    if (status === 'REJECTED' && note.length < 3) {
+      res.status(400).json({ error: 'A rejection reason of at least 3 characters is required.' });
+      return;
+    }
+
+    refund.status = status === 'APPROVED' ? 'processing' : 'rejected';
+    refund.reviewedAt = new Date().toISOString();
+    refund.reviewerName = req.user.name;
+    refund.reviewNote = note || undefined;
+    const sos = db.sosRequests.find((item) => item.id === refund.sosRequestId);
+    if (sos) sos.refundStatus = refund.status;
+    saveDatabase(db);
+    res.json({ refund });
+  });
+
   router.patch('/ecosystem/sos/:id/status', requireDemoAuth, (req, res) => {
     const sos = db.sosRequests.find((s) => s.id === req.params.id);
-    if (sos && req.body?.status) sos.status = req.body.status as SOSStatus;
+    if (sos && req.body?.status) {
+      sos.status = req.body.status as SOSStatus;
+      if (sos.status === 'unable_to_service' && !db.refunds.some((refund) => refund.sosRequestId === sos.id)) {
+        const reason = 'The mechanic could not service the bike on-site.';
+        db.refunds.unshift({
+          id: `REF-${Math.floor(300 + Math.random() * 699)}`,
+          sosRequestId: sos.id,
+          riderId: sos.riderId,
+          riderName: sos.riderName,
+          amount: sos.bikeSosFee,
+          reason,
+          eligibility: 'Eligible — Unable to Service On-Site',
+          status: 'none',
+          paymentRef: '',
+          createdAt: nowDateTimeStr(),
+        });
+        sos.refundStatus = 'none';
+        sos.refundReason = reason;
+      }
+    }
     saveDatabase(db);
     res.json({ ok: true });
   });

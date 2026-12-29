@@ -32,7 +32,7 @@ describe('Authoritative SOS Pricing & Atomic Single-Winner Dispatch', () => {
     });
   });
 
-  it('prevents dual acceptance and records the exact paid fee refund on timeout exhaustion', async () => {
+  it('prevents dual acceptance and records refund eligibility after timeout exhaustion', async () => {
     const sosRow: Record<string, unknown> = {
       id: 'sos-1',
       code: 'SOS-90001',
@@ -166,10 +166,13 @@ describe('Authoritative SOS Pricing & Atomic Single-Winner Dispatch', () => {
     });
     expect((exhausted as { kind: string }).kind).toBe('FAILED');
     expect(sosRow.status).toBe(SosStatus.FAILED_NO_GARAGE);
-    expect(refunds).toHaveLength(1);
-    expect(refunds[0]).toMatchObject({ amountInr: 73, paymentId: 'payment-sos-1' });
-    expect(refunds[0].status).toBe(RefundStatus.INITIATED);
+    expect(refunds).toHaveLength(0);
     expect(sosRefunds).toHaveLength(1);
+    expect(sosRefunds[0]).toMatchObject({
+      eligibility: 'ELIGIBLE_NO_GARAGE_ACCEPTED',
+      amountInr: 73,
+      status: RefundStatus.NONE,
+    });
     expect(DispatchAttemptStatus.OFFERED).toBe('OFFERED');
   });
 });

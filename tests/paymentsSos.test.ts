@@ -36,6 +36,7 @@ describe('SOS payment checkout and verification', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     env.RAZORPAY_KEY_ID = 'rzp_test_public_key';
+    env.RAZORPAY_KEY_SECRET = 'rzp_test_secret';
     env.PAYMENT_TEST_MODE = 'false';
   });
 
@@ -310,5 +311,145 @@ describe('SOS payment checkout and verification', () => {
 
     expect(response.status).toBe(402);
     expect(response.body.error.code).toBe('SOS_FEE_PAYMENT_REQUIRED');
+  });
+
+  it('approves a pending rider request before calling Razorpay', async () => {
+    const refund = {
+      id: '55555555-5555-4555-8555-555555555555',
+      code: 'BKS-REF-0001',
+      amountInr: 50,
+      reason: 'No eligible garage accepted the SOS request.',
+      status: 'INITIATED',
+      payment: { status: 'CAPTURED', razorpayPaymentId: 'pay_123', amountInr: 50 },
+    };
+    const refundTransactionCreate = vi.fn(async ({ data }: { data: Record<string, unknown> }) => data);
+    const tx = {
+      refund: {
+        updateMany: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+          Object.assign(refund, data);
+          return { count: 1 };
+        }),
+        findUniqueOrThrow: vi.fn(async () => refund),
+      },
+      sosRefund: { updateMany: vi.fn(async () => ({ count: 1 })) },
+      refundTransaction: {
+        findUnique: vi.fn(async () => null),
+        create: refundTransactionCreate,
+      },
+    };
+    const app = createBackendApp({
+      refund: { findUnique: vi.fn(async () => refund) },
+      $transaction: vi.fn(async (callback: (tx: unknown) => unknown) => callback(tx)),
+      auditLog: {
+        findFirst: vi.fn(async () => null),
+        count: vi.fn(async () => 0),
+        create: vi.fn(async () => ({})),
+      },
+    } as unknown as PrismaClient);
+    paymentGateway.issueRazorpayRefund.mockResolvedValue({ id: 'rfnd_123' });
+
+    const response = await request(app)
+      .patch(`/api/v1/admin/refunds/${refund.id}`)
+      .set('Authorization', `Bearer ${tokenFor('ADMIN')}`)
+      .send({ status: 'APPROVED' });
+
+    expect(response.status).toBe(200);
+    expect(refund.status).toBe('APPROVED');
+    expect(paymentGateway.issueRazorpayRefund).toHaveBeenCalledWith(
+      'pay_123',
+      50,
+      expect.objectContaining({ refundCode: 'BKS-REF-0001' })
+    );
+    expect(refundTransactionCreate).toHaveBeenCalledWith({
+      data: {
+        refundId: refund.id,
+        razorpayRefundId: 'rfnd_123',
+        status: 'APPROVED',
+        amountInr: 50,
+      },
+    });
+  });
+
+  it('updates refund records if Razorpay webhook arrives before the API stores its refund ID', async () => {
+    const refund = {
+      id: '66666666-6666-4666-8666-666666666666',
+      code: 'BKS-REF-0002',
+      amountInr: 50,
+      status: 'APPROVED',
+      failureReason: null,
+      payment: { id: paymentId, razorpayPaymentId: 'pay_123', amountInr: 50 },
+    };
+    const payment = { id: paymentId, status: 'CAPTURED' };
+    const transaction = {
+      id: '77777777-7777-4777-8777-777777777777',
+      refundId: refund.id,
+      razorpayRefundId: 'rfnd_456',
+      amountInr: 50,
+      status: 'PROCESSED',
+      refund,
+    };
+    const refundUpdate = vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+      Object.assign(refund, data);
+      return refund;
+    });
+    const paymentUpdate = vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+      Object.assign(payment, data);
+      return payment;
+    });
+    const transactionCreate = vi.fn(async () => transaction);
+    const tx = {
+      paymentWebhook: { create: vi.fn(async () => ({})) },
+      refundTransaction: {
+        findMany: vi.fn(async () => []),
+        create: transactionCreate,
+        updateMany: vi.fn(async () => ({ count: 1 })),
+      },
+      refund: {
+        findUnique: vi.fn(async () => refund),
+        update: refundUpdate,
+      },
+      sosRefund: { updateMany: vi.fn(async () => ({ count: 1 })) },
+      payment: { update: paymentUpdate },
+    };
+    const app = createBackendApp({
+      paymentWebhook: { findUnique: vi.fn(async () => null) },
+      $transaction: vi.fn(async (callback: (tx: unknown) => unknown) => callback(tx)),
+    } as unknown as PrismaClient);
+    paymentGateway.verifyRazorpayWebhookSignature.mockReturnValue(true);
+
+    const response = await request(app)
+      .post('/api/v1/payments/webhooks/razorpay')
+      .set('x-razorpay-signature', 'valid-signature')
+      .set('x-razorpay-event-id', 'evt_refund_456')
+      .send({
+        event: 'refund.processed',
+        payload: {
+          refund: {
+            entity: {
+              id: 'rfnd_456',
+              payment_id: 'pay_123',
+              amount: 5000,
+              notes: { refundCode: refund.code },
+            },
+          },
+        },
+      });
+
+    expect(response.status).toBe(200);
+    expect(transactionCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          refundId: refund.id,
+          razorpayRefundId: 'rfnd_456',
+          status: 'PROCESSED',
+        }),
+      })
+    );
+    expect(refundUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'PROCESSED' }) })
+    );
+    expect(paymentUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { status: 'REFUNDED' } })
+    );
   });
 });

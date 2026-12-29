@@ -521,13 +521,74 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
               if (!invoice) await activateSubscriptionForPayment(tx, payment);
             }
           }
-        } else if (eventType === 'refund.processed') {
-          const rzpRefundId = req.body?.payload?.refund?.entity?.id;
+        } else if (eventType === 'refund.processed' || eventType === 'refund.failed') {
+          const refundEntity = req.body?.payload?.refund?.entity;
+          const rzpRefundId = refundEntity?.id;
           if (rzpRefundId) {
-            await tx.refundTransaction.updateMany({
-              where: { razorpayRefundId: rzpRefundId },
-              data: { status: RefundStatus.PROCESSED, processedAt: new Date() },
+            const refundStatus =
+              eventType === 'refund.processed' ? RefundStatus.PROCESSED : RefundStatus.FAILED;
+            let transactions = await tx.refundTransaction.findMany({
+              where: { razorpayRefundId: String(rzpRefundId) },
+              include: { refund: { include: { payment: true } } },
             });
+            if (transactions.length === 0 && refundEntity?.notes?.refundCode) {
+              const candidate = await tx.refund.findUnique({
+                where: { code: String(refundEntity.notes.refundCode) },
+                include: { payment: true },
+              });
+              const amountPaise = Number(refundEntity.amount);
+              if (
+                candidate &&
+                (candidate.status === RefundStatus.APPROVED || candidate.status === RefundStatus.FAILED) &&
+                amountPaise === candidate.amountInr * 100 &&
+                candidate.payment?.razorpayPaymentId === String(refundEntity.payment_id || '')
+              ) {
+                const transaction = await tx.refundTransaction.create({
+                  data: {
+                    refundId: candidate.id,
+                    razorpayRefundId: String(rzpRefundId),
+                    status: refundStatus,
+                    amountInr: candidate.amountInr,
+                    processedAt: eventType === 'refund.processed' ? new Date() : undefined,
+                  },
+                  include: { refund: { include: { payment: true } } },
+                });
+                transactions = [transaction];
+              }
+            }
+            await tx.refundTransaction.updateMany({
+              where: { razorpayRefundId: String(rzpRefundId) },
+              data: {
+                status: refundStatus,
+                processedAt: eventType === 'refund.processed' ? new Date() : undefined,
+              },
+            });
+            for (const transaction of transactions) {
+              await tx.refund.update({
+                where: { id: transaction.refundId },
+                data: {
+                  status: refundStatus,
+                  failureReason:
+                    eventType === 'refund.failed'
+                      ? String(req.body?.payload?.refund?.entity?.failure_reason || 'Razorpay refund failed.')
+                      : null,
+                },
+              });
+              await tx.sosRefund.updateMany({
+                where: { refundId: transaction.refundId },
+                data: { status: refundStatus },
+              });
+              if (
+                eventType === 'refund.processed' &&
+                transaction.refund.payment &&
+                transaction.refund.amountInr >= transaction.refund.payment.amountInr
+              ) {
+                await tx.payment.update({
+                  where: { id: transaction.refund.payment.id },
+                  data: { status: PaymentStatus.REFUNDED },
+                });
+              }
+            }
           }
         }
       });

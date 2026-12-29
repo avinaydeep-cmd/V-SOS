@@ -103,9 +103,9 @@ Vercel and Netlify are **serverless** platforms designed for short-lived HTTP re
    - **Root Directory:** *(leave blank if repo root is `backend`, or set to `backend` if monorepo)*
    - **Build Command:**
      ```bash
-     npm install && npm run build
+     npm install --include=dev && npm run build
      ```
-     *(Note: `package.json` already has `"postinstall": "prisma generate"`, which runs automatically during `npm install`.)*
+     *(Note: `--include=dev` is required when `NODE_ENV=production` is set so `esbuild` is installed; `postinstall` also runs `prisma generate` automatically.)*
    - **Start Command:**
      ```bash
      npm start
@@ -117,8 +117,10 @@ Vercel and Netlify are **serverless** platforms designed for short-lived HTTP re
    NODE_ENV=production
    PORT=10000
    DATABASE_URL=<your-neon-or-supabase-url>
+   DIRECT_URL=<your-neon-direct-url-without-pooler>
    JWT_ACCESS_SECRET=<generate-a-long-random-string>
    JWT_REFRESH_SECRET=<generate-a-long-random-string>
+   OTP_HASH_SECRET=<generate-a-long-random-string>
    FRONTEND_ORIGIN=https://<your-app>.vercel.app
    CORS_ORIGINS=https://<your-app>.vercel.app
    TRUST_PROXY=1
@@ -132,7 +134,7 @@ Vercel and Netlify are **serverless** platforms designed for short-lived HTTP re
    ```
 6. Verify it works by opening:
    ```text
-   https://<your-backend>.onrender.com/health
+   https://<your-backend>.onrender.com/api/health
    ```
 
 > **Cold-start tip:** Render's free tier sleeps after ~15 minutes of inactivity. The first request after sleep takes **30–50 seconds** to wake up. Once awake, REST API and Socket.IO work normally.
@@ -205,7 +207,7 @@ Vercel and Netlify are **serverless** platforms designed for short-lived HTTP re
 
 ## 6. Post-Deployment Smoke Test Checklist
 
-- [ ] `GET https://<your-backend>.onrender.com/health` returns `200 OK`
+- [ ] `GET https://<your-backend>.onrender.com/api/health` returns `200 OK`
 - [ ] Frontend loads cleanly at `https://<your-app>.vercel.app` (no console/CORS errors)
 - [ ] Login works for **Admin**, **Manager**, **Supervisor**, **Garage**, and **Rider**
 - [ ] Socket.IO connects (`wss://<your-backend>.onrender.com/socket.io/...`)

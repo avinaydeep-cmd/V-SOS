@@ -28,6 +28,8 @@ export const openApiSpec = {
     '/auth/password/forgot/reset': { post: { summary: 'Reset password using a valid phone OTP and revoke existing sessions', security: [], responses: { '200': { description: 'Password updated' } } } },
     '/auth/me': { get: { summary: 'Get authoritative authenticated user profile', responses: { '200': { description: 'User claims' } } } },
     '/riders/me': { get: { summary: 'Get rider profile, vehicles, and service history' }, patch: { summary: 'Update rider profile' } },
+    '/riders/me/refunds': { get: { summary: 'List the authenticated rider’s eligible SOS refunds and request history' } },
+    '/riders/me/refunds/{sosRequestId}/request': { post: { summary: 'Submit one refund request for an eligible SOS failure' } },
     '/riders/vehicles': { post: { summary: 'Add two-wheeler to rider garage' } },
     '/riders/vehicles/{id}': { patch: { summary: 'Update an owned vehicle and reschedule pending maintenance reminders' } },
     '/discovery/outlets': { get: { summary: 'Discover verified garages and showrooms with PostGIS distance', security: [] } },
@@ -88,6 +90,6 @@ export const openApiSpec = {
     '/admin/garages/{branchId}/verify': { patch: { summary: 'Admin approves/rejects/suspends garage branch' } },
     '/admin/garages/{branchId}/call-only': { patch: { summary: 'Update garage call-only mode' } },
     '/admin/showrooms/{branchId}/call-only': { patch: { summary: 'Update showroom call-only mode' } },
-    '/admin/refunds/{refundId}': { patch: { summary: 'Admin processes ₹50 SOS refund' } },
+    '/admin/refunds/{refundId}': { patch: { summary: 'Super Admin approves a pending refund or rejects it with a reason' } },
   },
 };

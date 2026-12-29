@@ -134,7 +134,7 @@ export class SosDispatchService {
     const firstCandidate = orderedCandidates[0];
 
     if (!firstCandidate) {
-      // No eligible garages within 50 km -> mark failed & automatically create a fee refund.
+      // No eligible garages within 50 km -> record eligibility for a rider refund request.
       const failed = await this.prisma.$transaction(async (tx) => {
         const sos = await tx.sosRequest.create({
           data: {
@@ -162,31 +162,19 @@ export class SosDispatchService {
                 {
                   status: SosStatus.FAILED_NO_GARAGE,
                   label: 'No Garage Available',
-                  detail: `No SOS-enabled garage available within 50 km. ₹${payment.amountInr} refund initiated.`,
+                  detail: `No SOS-enabled garage available within 50 km. A ₹${payment.amountInr} refund may be requested.`,
                 },
               ],
             },
           },
         });
 
-        const refund = await tx.refund.create({
-          data: {
-            code: `REF-${Math.floor(10000 + Math.random() * 89999)}`,
-            paymentId: payment.id,
-            riderId: rider.id,
-            amountInr: payment.amountInr,
-            reason: 'No SOS-enabled garage available within 50 km.',
-            status: RefundStatus.INITIATED,
-          },
-        });
-
         await tx.sosRefund.create({
           data: {
             sosRequestId: sos.id,
-            refundId: refund.id,
             eligibility: 'ELIGIBLE_NO_GARAGE_ACCEPTED',
             amountInr: payment.amountInr,
-            status: RefundStatus.INITIATED,
+            status: RefundStatus.NONE,
           },
         });
 
@@ -469,33 +457,14 @@ export class SosDispatchService {
           },
         });
 
-        const feePayment = await tx.payment.findFirst({
-          where: {
-            purpose: PaymentPurpose.SOS_FEE,
-            referenceId: sos.idempotencyKey,
-            status: PaymentStatus.CAPTURED,
-          },
-          select: { id: true },
-        });
         const refundAmountInr = sos.bikeSosFeeInr;
-        const refund = await tx.refund.create({
-          data: {
-            code: `REF-${Math.floor(10000 + Math.random() * 89999)}`,
-            riderId: sos.riderId,
-            paymentId: feePayment?.id,
-            amountInr: refundAmountInr,
-            reason: 'All eligible garages declined or timed out.',
-            status: RefundStatus.INITIATED,
-          },
-        });
 
         await tx.sosRefund.create({
           data: {
             sosRequestId: sos.id,
-            refundId: refund.id,
             eligibility: 'ELIGIBLE_NO_GARAGE_ACCEPTED',
             amountInr: refundAmountInr,
-            status: RefundStatus.INITIATED,
+            status: RefundStatus.NONE,
           },
         });
 
@@ -504,7 +473,7 @@ export class SosDispatchService {
             sosRequestId: sos.id,
             status: SosStatus.FAILED_NO_GARAGE,
             label: 'No Garage Accepted',
-            detail: `All garages skipped/timed out. ₹${refundAmountInr} BIKE SOS refund initiated.`,
+            detail: `All garages skipped/timed out. A ₹${refundAmountInr} BIKE SOS refund may be requested.`,
           },
         });
 
@@ -667,32 +636,13 @@ export class SosDispatchService {
       }
 
       if (params.nextStatus === SosStatus.UNABLE_TO_SERVICE) {
-        const feePayment = await tx.payment.findFirst({
-          where: {
-            purpose: PaymentPurpose.SOS_FEE,
-            referenceId: sos.idempotencyKey,
-            status: PaymentStatus.CAPTURED,
-          },
-          select: { id: true },
-        });
         const refundAmountInr = sos.bikeSosFeeInr;
-        const refund = await tx.refund.create({
-          data: {
-            code: `REF-${Math.floor(10000 + Math.random() * 89999)}`,
-            riderId: sos.riderId,
-            paymentId: feePayment?.id,
-            amountInr: refundAmountInr,
-            reason: 'Mechanic arrived on-site but vehicle could not be serviced on-site.',
-            status: RefundStatus.INITIATED,
-          },
-        });
         await tx.sosRefund.create({
           data: {
             sosRequestId: sos.id,
-            refundId: refund.id,
             eligibility: 'ELIGIBLE_UNABLE_TO_SERVICE_ONSITE',
             amountInr: refundAmountInr,
-            status: RefundStatus.INITIATED,
+            status: RefundStatus.NONE,
           },
         });
       }

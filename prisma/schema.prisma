@@ -107,6 +107,7 @@ enum RefundStatus {
   APPROVED
   PROCESSED
   REJECTED
+  FAILED
 }
 
 enum SubscriptionOwnerType {
@@ -192,6 +193,8 @@ model User {
   notifications        Notification[]
   supportTickets       SupportTicket[]
   auditLogs            AuditLog[]
+  refundRequests       Refund[]             @relation("RefundRequestedBy")
+  refundReviews        Refund[]             @relation("RefundReviewedBy")
 
   @@index([phone, isActive])
   @@map("users")
@@ -1248,20 +1251,31 @@ model PaymentWebhook {
 }
 
 model Refund {
-  id        String       @id @default(uuid()) @db.Uuid
-  paymentId String?      @map("payment_id") @db.Uuid
-  code      String       @unique
-  riderId   String       @map("rider_id") @db.Uuid
-  amountInr Int          @default(50) @map("amount_inr")
-  reason    String
-  status    RefundStatus @default(INITIATED)
-  createdAt DateTime     @default(now()) @map("created_at")
-  updatedAt DateTime     @updatedAt @map("updated_at")
+  id                String       @id @default(uuid()) @db.Uuid
+  paymentId         String?      @map("payment_id") @db.Uuid
+  code              String       @unique
+  riderId           String       @map("rider_id") @db.Uuid
+  amountInr         Int          @default(50) @map("amount_inr")
+  reason            String
+  status            RefundStatus @default(INITIATED)
+  requestedAt       DateTime?    @map("requested_at")
+  requestedByUserId String?      @map("requested_by_user_id") @db.Uuid
+  requestNote       String?      @map("request_note")
+  reviewedAt        DateTime?    @map("reviewed_at")
+  reviewedByUserId  String?      @map("reviewed_by_user_id") @db.Uuid
+  reviewNote        String?      @map("review_note")
+  failureReason     String?      @map("failure_reason")
+  createdAt         DateTime     @default(now()) @map("created_at")
+  updatedAt         DateTime     @updatedAt @map("updated_at")
 
   payment      Payment?            @relation(fields: [paymentId], references: [id])
+  requestedBy  User?               @relation("RefundRequestedBy", fields: [requestedByUserId], references: [id], onDelete: SetNull)
+  reviewedBy   User?               @relation("RefundReviewedBy", fields: [reviewedByUserId], references: [id], onDelete: SetNull)
   transactions RefundTransaction[]
   sosRefund    SosRefund?
 
+  @@index([riderId, requestedAt, createdAt])
+  @@index([status, createdAt])
   @@map("refunds")
 }
 
