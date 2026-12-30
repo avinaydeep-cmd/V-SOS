@@ -9,7 +9,12 @@ async function main() {
   if (!adminPassword) {
     throw new Error('SEED_ADMIN_PASSWORD must be set before seeding the admin account.');
   }
+  const garagePassword = process.env.SEED_GARAGE_PASSWORD;
+  if (!garagePassword) {
+    throw new Error('SEED_GARAGE_PASSWORD must be set before seeding the garage account.');
+  }
   const adminPasswordHash = await hashPassword(adminPassword);
+  const garagePasswordHash = await hashPassword(garagePassword);
 
   // 1. Roles
   const roleDefs: { code: AuthRoleType; name: string; description: string }[] = [
@@ -168,21 +173,23 @@ async function main() {
     },
   });
 
+  const garageUser = await prisma.user.upsert({
+    where: { phone: '+919000111201' },
+    update: { passwordHash: garagePasswordHash },
+    create: {
+      countryCode: '+91',
+      phone: '+919000111201',
+      passwordHash: garagePasswordHash,
+      profile: { create: { fullName: 'Srinivas Rao', avatarInitials: 'SR' } },
+    },
+  });
+
   const existingGarageCount = await prisma.garageBranch.count();
   if (existingGarageCount === 0) {
     const garageRole = await prisma.role.findUniqueOrThrow({ where: { code: AuthRoleType.GARAGE } });
-    const gUser = await prisma.user.upsert({
-      where: { phone: '+919000111201' },
-      update: {},
-      create: {
-        countryCode: '+91',
-        phone: '+919000111201',
-        profile: { create: { fullName: 'Srinivas Rao', avatarInitials: 'SR' } },
-      },
-    });
     const garage = await prisma.garage.create({
       data: {
-        ownerUserId: gUser.id,
+        ownerUserId: garageUser.id,
         legalName: 'Sri Sai Bike Care',
         ownerName: 'Srinivas Rao',
         verificationStatus: VerificationStatus.APPROVED,
@@ -204,7 +211,7 @@ async function main() {
     });
     await prisma.userRole.create({
       data: {
-        userId: gUser.id,
+        userId: garageUser.id,
         roleId: garageRole.id,
         garageBranchId: garage.branches[0].id,
       },

@@ -37,7 +37,7 @@ const VerifyPaymentSchema = z.object({
 });
 
 function paymentTestModeEnabled(): boolean {
-  return env.PAYMENT_TEST_MODE === 'true' && env.NODE_ENV !== 'production';
+  return env.PAYMENT_TEST_MODE === 'true';
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;

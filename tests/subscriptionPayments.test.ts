@@ -42,6 +42,72 @@ describe('subscription payment checkout and activation', () => {
     vi.clearAllMocks();
     env.RAZORPAY_KEY_ID = 'rzp_test_public_key';
     env.PAYMENT_TEST_MODE = 'false';
+    env.NODE_ENV = 'test';
+  });
+
+  it('simulates and activates a subscription without Razorpay in payment test mode, including production deployments', async () => {
+    env.PAYMENT_TEST_MODE = 'true';
+    env.NODE_ENV = 'production';
+
+    const payment = {
+      id: paymentId,
+      userId,
+      purpose: 'SUBSCRIPTION',
+      referenceId: branchId,
+      subscriptionPlanCode: 'GARAGE_STD_499_MO',
+      amountInr: 499,
+      currency: 'INR',
+      status: 'CAPTURED',
+      razorpayOrderId: `test_order_${idempotencyKey}`,
+      razorpayPaymentId: `test_payment_${idempotencyKey}`,
+    };
+    const createPayment = vi.fn().mockResolvedValue(payment);
+    const createSubscription = vi.fn().mockResolvedValue({ id: 'subscription-test' });
+    const createTransaction = vi.fn().mockResolvedValue({ id: 'invoice-test' });
+    const plan = {
+      id: 'plan-garage-monthly',
+      code: 'GARAGE_STD_499_MO',
+      ownerType: 'GARAGE_BRANCH',
+      cadence: 'MONTHLY',
+      priceInr: 499,
+      isActive: true,
+    };
+    const app = createBackendApp({
+      payment: { findUnique: vi.fn().mockResolvedValue(null) },
+      subscriptionPlan: {
+        findUnique: vi.fn().mockResolvedValue(plan),
+      },
+      garageBranch: { findFirst: vi.fn().mockResolvedValue({ id: branchId }) },
+      $transaction: vi.fn((callback: (tx: unknown) => unknown) =>
+        callback({
+          payment: { create: createPayment },
+          subscriptionPlan: { findUnique: vi.fn().mockResolvedValue(plan) },
+          garageBranch: { findFirst: vi.fn().mockResolvedValue({ id: branchId }) },
+          subscription: {
+            findFirst: vi.fn().mockResolvedValue(null),
+            create: createSubscription,
+          },
+          subscriptionTransaction: { create: createTransaction },
+        })
+      ),
+    } as unknown as PrismaClient);
+
+    const response = await request(app)
+      .post('/api/v1/payments/orders')
+      .set('Authorization', `Bearer ${tokenFor('GARAGE', [branchId])}`)
+      .send({
+        purpose: 'SUBSCRIPTION',
+        referenceId: branchId,
+        planCode: 'GARAGE_STD_499_MO',
+        idempotencyKey,
+      });
+
+    expect(response.status).toBe(201);
+    expect(response.body.data.payment.status).toBe('CAPTURED');
+    expect(response.body.data.razorpayOrder.keyId).toBe('test_mode');
+    expect(createSubscription).toHaveBeenCalled();
+    expect(createTransaction).toHaveBeenCalled();
+    expect(paymentGateway.createRazorpayOrder).not.toHaveBeenCalled();
   });
 
   it('creates a server-priced order and persists the exact selected plan', async () => {
