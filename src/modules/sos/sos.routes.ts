@@ -98,6 +98,38 @@ export function createSosRouter(prisma: PrismaClient): Router {
   );
 
   router.get(
+    '/history',
+    requireAuth,
+    requireRole('RIDER'),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const rider = await prisma.riderProfile.findUnique({
+        where: { userId: req.auth!.sub },
+        select: { id: true },
+      });
+      if (!rider) throw new AppError(404, 'RIDER_NOT_FOUND', 'Rider profile not found.');
+
+      const sosRequests = await prisma.sosRequest.findMany({
+        where: { riderId: rider.id },
+        include: {
+          vehicle: { include: { brand: true } },
+          currentGarage: { select: { id: true, name: true, area: true } },
+          assignment: {
+            include: {
+              garageMechanic: true,
+              locations: { orderBy: { recordedAt: 'desc' }, take: 1 },
+            },
+          },
+          sosRefund: true,
+          statusHistory: { orderBy: { createdAt: 'asc' } },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      res.json({ success: true, data: { sosRequests } });
+    })
+  );
+
+  router.get(
     '/:id',
     requireAuth,
     asyncHandler(async (req: AuthedRequest, res) => {

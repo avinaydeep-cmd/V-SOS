@@ -66,6 +66,7 @@ export const openApiSpec = {
     '/payments/orders': { post: { summary: 'Create server-priced, branch-authorized Razorpay order' } },
     '/payments/verify': { post: { summary: 'Verify captured payment and activate the linked subscription with an invoice' } },
     '/payments/webhooks/razorpay': { post: { summary: 'Idempotent Razorpay webhook receiver', security: [] } },
+    '/sos/history': { get: { summary: 'List all SOS requests belonging to the authenticated rider' } },
     '/marketplace/listings': { get: { summary: 'Call-only two-wheeler marketplace feed', security: [] }, post: { summary: 'Submit bike listing for Admin moderation' } },
     '/marketplace/listings/mine': { get: { summary: 'List the authenticated rider’s listings and moderation feedback' } },
     '/marketplace/listings/{listingId}/enquiries': { post: { summary: 'Request a callback or test ride for an approved listing' } },

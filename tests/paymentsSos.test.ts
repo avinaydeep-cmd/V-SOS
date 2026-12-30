@@ -89,6 +89,48 @@ describe('SOS payment checkout and verification', () => {
     );
   });
 
+  it('captures an SOS fee without Razorpay in payment test mode, including production deployments', async () => {
+    env.PAYMENT_TEST_MODE = 'true';
+    env.NODE_ENV = 'production';
+    const payment = {
+      id: paymentId,
+      userId,
+      purpose: 'SOS_FEE',
+      referenceId: idempotencyKey,
+      amountInr: 65,
+      currency: 'INR',
+      status: 'CAPTURED',
+      razorpayOrderId: `test_order_sos-fee-${idempotencyKey}`,
+      razorpayPaymentId: `test_payment_sos-fee-${idempotencyKey}`,
+    };
+    const createPayment = vi.fn().mockResolvedValue(payment);
+    const app = createBackendApp({
+      payment: { findUnique: vi.fn().mockResolvedValue(null) },
+      riderProfile: { findUnique: vi.fn().mockResolvedValue({ id: 'rider-profile-1' }) },
+      sosRequest: { findFirst: vi.fn().mockResolvedValue(null) },
+      systemSetting: { findUnique: vi.fn().mockResolvedValue({ value: '65' }) },
+      $transaction: vi.fn((callback: (tx: unknown) => unknown) =>
+        callback({ payment: { create: createPayment } })
+      ),
+    } as unknown as PrismaClient);
+
+    const response = await request(app)
+      .post('/api/v1/payments/orders')
+      .set('Authorization', `Bearer ${tokenFor()}`)
+      .send({
+        purpose: 'SOS_FEE',
+        referenceId: idempotencyKey,
+        idempotencyKey: `sos-fee-${idempotencyKey}`,
+      });
+
+    expect(response.status).toBe(201);
+    expect(response.body.data.payment.status).toBe('CAPTURED');
+    expect(paymentGateway.createRazorpayOrder).not.toHaveBeenCalled();
+    expect(createPayment).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'CAPTURED' }) })
+    );
+  });
+
   it('does not allow another user to reuse a payment idempotency key', async () => {
     const app = createBackendApp({
       payment: {
