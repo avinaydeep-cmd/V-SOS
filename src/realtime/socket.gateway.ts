@@ -1,6 +1,7 @@
 import http from 'http';
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import { AccessTokenClaims, verifyAccessToken } from '../common/auth.middleware';
+import { isLoopbackWebOrigin } from '../common/cors';
 import { env } from '../config/env';
 
 interface AuthedSocket extends Socket {
@@ -30,8 +31,7 @@ class SocketGateway {
             !origin ||
             origin === env.FRONTEND_URL ||
             configuredOrigins.includes(origin) ||
-            origin.startsWith('http://localhost') ||
-            origin.startsWith('https://localhost') ||
+            isLoopbackWebOrigin(origin) ||
             origin.startsWith('capacitor://')
           ) {
             cb(null, true);

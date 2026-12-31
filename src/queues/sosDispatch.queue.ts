@@ -1,5 +1,6 @@
 import { Job, Queue, Worker } from 'bullmq';
 import { getRedisClient } from './redis';
+import { SOS_GARAGE_RESPONSE_WINDOW_MS } from '../modules/sos/sos.constants';
 
 export const SOS_TIMEOUT_QUEUE = 'bikesos-sos-dispatch-timeout';
 
@@ -48,7 +49,7 @@ export function initSosDispatchQueue(onTimeout: (data: SosTimeoutJobData) => Pro
 
 export async function scheduleSosAttemptTimeout(
   data: SosTimeoutJobData,
-  delayMs = 30_000
+  delayMs = SOS_GARAGE_RESPONSE_WINDOW_MS
 ): Promise<void> {
   if (!dispatchQueue) return;
   const jobId = `sos-${data.sosRequestId}-attempt-${data.attemptOrder}`;

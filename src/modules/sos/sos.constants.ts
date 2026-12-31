@@ -1,0 +1,2 @@
+export const SOS_DISPATCH_RADIUS_KM = 20;
+export const SOS_GARAGE_RESPONSE_WINDOW_MS = 60_000;

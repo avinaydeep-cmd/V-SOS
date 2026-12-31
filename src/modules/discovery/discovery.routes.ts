@@ -74,6 +74,10 @@ const DiscoveryQuerySchema = z.object({
   lat: z.coerce.number().min(-90).max(90).default(17.4486),
   lng: z.coerce.number().min(-180).max(180).default(78.3908),
   radiusKm: z.coerce.number().min(1).max(50).default(50),
+  onlineOnly: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
   brand: z.string().max(60).optional(),
   type: z
     .string()
@@ -176,7 +180,12 @@ export function createDiscoveryRouter(prisma: PrismaClient): Router {
             priorityScore: (brandMatch ? 20 : 0) - distanceKm,
           };
         })
-        .filter((g) => g.distanceKm <= q.radiusKm && g.serviceMatch);
+        .filter(
+          (g) =>
+            g.distanceKm <= q.radiusKm &&
+            g.serviceMatch &&
+            (!q.onlineOnly || (g.sosEnabled && !g.temporaryPause))
+        );
 
       const normalizedShowrooms = showrooms
         .map((s) => {
@@ -227,7 +236,7 @@ export function createDiscoveryRouter(prisma: PrismaClient): Router {
             priorityScore: (brandMatch ? 100 : 0) - distanceKm,
           };
         })
-        .filter((s) => s.distanceKm <= q.radiusKm && s.serviceMatch);
+        .filter((s) => s.distanceKm <= q.radiusKm && s.serviceMatch && (!q.onlineOnly || s.isOpenNow));
 
       const results = [...normalizedShowrooms, ...normalizedGarages].sort(
         (a, b) => b.priorityScore - a.priorityScore

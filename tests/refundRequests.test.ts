@@ -24,9 +24,13 @@ function riderApp(options?: {
   sosStatus?: SosStatus;
   eligibility?: string;
   existingRefund?: Record<string, unknown> | null;
+  assignment?: Record<string, unknown> | null;
+  noSosRefund?: boolean;
 }) {
   const existingRefund = options?.existingRefund || null;
-  const sosRefund: Record<string, unknown> = {
+  let sosRefund: Record<string, unknown> | null = options?.noSosRefund
+    ? null
+    : {
     id: '00000000-0000-4000-8000-000000000104',
     sosRequestId,
     refundId: existingRefund?.id || null,
@@ -40,8 +44,10 @@ function riderApp(options?: {
     riderId: riderProfileId,
     idempotencyKey: 'sos-payment-reference',
     bikeSosFeePaid: true,
+    bikeSosFeeInr: 50,
     status: options?.sosStatus || SosStatus.FAILED_NO_GARAGE,
     sosRefund,
+    assignment: options?.assignment ?? null,
   };
   const createdRefunds: Array<Record<string, unknown>> = [];
   const prismaMock = {
@@ -58,7 +64,7 @@ function riderApp(options?: {
     },
     sosRequest: {
       findFirst: vi.fn(async ({ where }: { where: { id: string; riderId: string } }) =>
-        where.id === sosRequestId && where.riderId === riderProfileId ? sos : null
+        where.id === sosRequestId && where.riderId === riderProfileId ? { ...sos, sosRefund } : null
       ),
     },
     payment: {
@@ -69,16 +75,27 @@ function riderApp(options?: {
       })),
     },
     sosRefund: {
-      findMany: vi.fn(async () => [sosRefund]),
+      findMany: vi.fn(async () => (sosRefund ? [sosRefund] : [])),
       updateMany: vi.fn(async ({ where, data }: { where: { id: string; status: RefundStatus }; data: { status: RefundStatus } }) => {
-        if (where.id !== sosRefund.id || sosRefund.status !== where.status) return { count: 0 };
+        if (!sosRefund || where.id !== sosRefund.id || sosRefund.status !== where.status) return { count: 0 };
         Object.assign(sosRefund, data);
         return { count: 1 };
       }),
       findUnique: vi.fn(async () => sosRefund),
       update: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+        if (!sosRefund) throw new Error('SOS refund record missing in test fixture.');
         Object.assign(sosRefund, data);
         if (data.refundId) sosRefund.refund = createdRefunds.find((refund) => refund.id === data.refundId) || existingRefund;
+        return sosRefund;
+      }),
+      upsert: vi.fn(async ({ create }: { create: Record<string, unknown> }) => {
+        if (!sosRefund) {
+          sosRefund = {
+            id: '00000000-0000-4000-8000-000000000110',
+            ...create,
+            refund: null,
+          };
+        }
         return sosRefund;
       }),
     },
@@ -106,7 +123,9 @@ function riderApp(options?: {
     app: createBackendApp(prismaMock),
     prismaMock,
     createdRefunds,
-    sosRefund,
+    get sosRefund() {
+      return sosRefund;
+    },
   };
 }
 
@@ -158,7 +177,7 @@ describe('Rider SOS refund request lifecycle', () => {
       requestNote: 'Please return the SOS fee.',
       status: RefundStatus.INITIATED,
     });
-    expect(sosRefund.status).toBe(RefundStatus.INITIATED);
+    expect(sosRefund?.status).toBe(RefundStatus.INITIATED);
     expect(createdRefunds).toHaveLength(1);
 
     const retry = await request(app)
@@ -208,6 +227,52 @@ describe('Rider SOS refund request lifecycle', () => {
     expect(ineligible.status).toBe(409);
     expect(ineligible.body.error.code).toBe('REFUND_NOT_ELIGIBLE');
     expect(acceptedSos.createdRefunds).toHaveLength(0);
+  });
+
+  it('allows refund review for a paid SOS cancelled before acceptance, but not after assignment', async () => {
+    const cancelled = riderApp({
+      sosStatus: SosStatus.CANCELLED,
+      eligibility: 'ELIGIBLE_RIDER_CANCELLED_PRE_ACCEPTANCE',
+    });
+    const eligible = await request(cancelled.app)
+      .post(`/api/v1/riders/me/refunds/${sosRequestId}/request`)
+      .set('Authorization', `Bearer ${tokenFor('RIDER')}`)
+      .send({});
+
+    expect(eligible.status, JSON.stringify(eligible.body)).toBe(201);
+    expect(eligible.body.data.refund.reason).toBe('The rider cancelled before a garage accepted the SOS request.');
+
+    const assigned = riderApp({
+      sosStatus: SosStatus.CANCELLED,
+      eligibility: 'ELIGIBLE_RIDER_CANCELLED_PRE_ACCEPTANCE',
+      assignment: { id: 'assignment-1' },
+    });
+    const ineligible = await request(assigned.app)
+      .post(`/api/v1/riders/me/refunds/${sosRequestId}/request`)
+      .set('Authorization', `Bearer ${tokenFor('RIDER')}`)
+      .send({});
+
+    expect(ineligible.status).toBe(409);
+    expect(ineligible.body.error.code).toBe('REFUND_NOT_ELIGIBLE');
+    expect(assigned.createdRefunds).toHaveLength(0);
+  });
+
+  it('creates eligibility for a legacy pre-acceptance cancellation when no refund row exists', async () => {
+    const legacyCancelled = riderApp({
+      sosStatus: SosStatus.CANCELLED,
+      noSosRefund: true,
+    });
+    const response = await request(legacyCancelled.app)
+      .post(`/api/v1/riders/me/refunds/${sosRequestId}/request`)
+      .set('Authorization', `Bearer ${tokenFor('RIDER')}`)
+      .send({});
+
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    expect(response.body.data.refund.reason).toBe('The rider cancelled before a garage accepted the SOS request.');
+    expect(legacyCancelled.sosRefund).toMatchObject({
+      eligibility: 'ELIGIBLE_RIDER_CANCELLED_PRE_ACCEPTANCE',
+      status: RefundStatus.INITIATED,
+    });
   });
 
   it('allows only riders to access their refund history', async () => {

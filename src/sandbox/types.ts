@@ -295,7 +295,11 @@ export interface RefundRecord {
   riderName: string;
   amount: number; // ₹50
   reason: string;
-  eligibility: 'Eligible — No Garage Accepted' | 'Eligible — Unable to Service On-Site' | 'Ineligible';
+  eligibility:
+    | 'Eligible — No Garage Accepted'
+    | 'Eligible — Unable to Service On-Site'
+    | 'Eligible — Rider Cancelled Before Acceptance'
+    | 'Ineligible';
   status: RefundStatus;
   paymentRef: string;
   createdAt: string;

@@ -14,6 +14,7 @@ import { getRoadDistanceAndEta } from '../../integrations/maps.service';
 import { cancelSosAttemptTimeout, scheduleSosAttemptTimeout } from '../../queues/sosDispatch.queue';
 import { socketGateway } from '../../realtime/socket.gateway';
 import { computeAuthoritativeSosPricing, haversineDistanceKm } from './pricing.service';
+import { SOS_DISPATCH_RADIUS_KM, SOS_GARAGE_RESPONSE_WINDOW_MS } from './sos.constants';
 
 const TERMINAL_SOS_STATUSES: SosStatus[] = [
   SosStatus.REPAIR_COMPLETED,
@@ -24,6 +25,72 @@ const TERMINAL_SOS_STATUSES: SosStatus[] = [
 
 export class SosDispatchService {
   constructor(private readonly prisma: PrismaClient) {}
+
+  private async notifyRider(
+    userId: string,
+    title: string,
+    message: string,
+    data: { sosId: string; garageId?: string }
+  ) {
+    const notification = await this.prisma.notification.create({
+      data: { userId, targetRole: 'RIDER', title, message, type: 'sos' },
+    });
+    await dispatchPushNotification(this.prisma, {
+      userId,
+      notificationId: notification.id,
+      title: notification.title,
+      body: notification.message,
+      data,
+    });
+  }
+
+  private async findEligibleGarages(lat: number, lng: number, brandName: string) {
+    let candidates = await findNearbyEligibleGaragesPostGIS(
+      this.prisma,
+      lat,
+      lng,
+      brandName,
+      SOS_DISPATCH_RADIUS_KM
+    );
+
+    if (candidates.length === 0) {
+      const branches = await this.prisma.garageBranch.findMany({
+        where: {
+          deletedAt: null,
+          isVerified: true,
+          verificationStatus: 'APPROVED',
+          sosEnabled: true,
+          temporaryPause: false,
+        },
+        include: { brandCompatibility: { include: { brand: true } } },
+      });
+
+      candidates = branches
+        .map((branch) => {
+          const distanceKm = haversineDistanceKm(lat, lng, branch.lat, branch.lng);
+          const brandMatch = branch.brandCompatibility.some(
+            (compatibility) => compatibility.brand.name.toLowerCase() === brandName.toLowerCase()
+          );
+          return {
+            id: branch.id,
+            name: branch.name,
+            area: branch.area,
+            address: branch.address,
+            phone: branch.phone,
+            lat: branch.lat,
+            lng: branch.lng,
+            distanceMeters: distanceKm * 1000,
+            ratingAvg: branch.ratingAvg,
+            sosEnabled: branch.sosEnabled,
+            brandMatch,
+          };
+        })
+        .filter((candidate) => candidate.distanceMeters <= SOS_DISPATCH_RADIUS_KM * 1000)
+        .sort((a, b) => Number(b.brandMatch) - Number(a.brandMatch) || a.distanceMeters - b.distanceMeters);
+    }
+
+    return candidates;
+  }
 
   async createSos(params: {
     userId: string;
@@ -78,63 +145,36 @@ export class SosDispatchService {
 
     // 2. Active duplicate SOS guard
     const activeExisting = await this.prisma.sosRequest.findFirst({
-      where: { riderId: rider.id, status: { notIn: TERMINAL_SOS_STATUSES } },
+      where: {
+        riderId: rider.id,
+        OR: [
+          { status: { notIn: TERMINAL_SOS_STATUSES } },
+          {
+            status: {
+              in: [SosStatus.FAILED_NO_GARAGE, SosStatus.UNABLE_TO_SERVICE, SosStatus.CANCELLED],
+            },
+            bikeSosFeePaid: true,
+            OR: [
+              { sosRefund: { is: { status: { not: RefundStatus.PROCESSED } } } },
+              { sosRefund: { is: null } },
+            ],
+          },
+        ],
+      },
       include: { dispatchAttempts: true, assignment: true, statusHistory: true },
     });
     if (activeExisting) {
       throw new AppError(409, 'ACTIVE_SOS_EXISTS', `Active SOS (${activeExisting.code}) is already in progress.`);
     }
 
-    // 3. Discover eligible garages within 0-50 km (PostGIS primary, Prisma fallback)
-    let orderedCandidates = await findNearbyEligibleGaragesPostGIS(
-      this.prisma,
-      params.lat,
-      params.lng,
-      vehicle.brand.name,
-      50
-    );
-
-    if (orderedCandidates.length === 0) {
-      const branches = await this.prisma.garageBranch.findMany({
-        where: {
-          deletedAt: null,
-          isVerified: true,
-          verificationStatus: 'APPROVED',
-          sosEnabled: true,
-          temporaryPause: false,
-        },
-        include: { brandCompatibility: { include: { brand: true } } },
-      });
-
-      orderedCandidates = branches
-        .map((b) => {
-          const km = haversineDistanceKm(params.lat, params.lng, b.lat, b.lng);
-          const brandMatch = b.brandCompatibility.some(
-            (cb) => cb.brand.name.toLowerCase() === vehicle.brand.name.toLowerCase()
-          );
-          return {
-            id: b.id,
-            name: b.name,
-            area: b.area,
-            address: b.address,
-            phone: b.phone,
-            lat: b.lat,
-            lng: b.lng,
-            distanceMeters: km * 1000,
-            ratingAvg: b.ratingAvg,
-            sosEnabled: b.sosEnabled,
-            brandMatch,
-          };
-        })
-        .filter((c) => c.distanceMeters <= 50_000)
-        .sort((a, b) => Number(b.brandMatch) - Number(a.brandMatch) || a.distanceMeters - b.distanceMeters);
-    }
+    // 3. Discover eligible garages within 20 km (PostGIS primary, Prisma fallback).
+    const orderedCandidates = await this.findEligibleGarages(params.lat, params.lng, vehicle.brand.name);
 
     const code = `SOS-${Math.floor(10000 + Math.random() * 89999)}`;
     const firstCandidate = orderedCandidates[0];
 
     if (!firstCandidate) {
-      // No eligible garages within 50 km -> record eligibility for a rider refund request.
+      // No eligible garages within 20 km -> record eligibility for a rider refund request.
       const failed = await this.prisma.$transaction(async (tx) => {
         const sos = await tx.sosRequest.create({
           data: {
@@ -156,13 +196,13 @@ export class SosDispatchService {
                 {
                   status: SosStatus.SEARCHING,
                   label: 'SOS Activated',
-                  detail: `Locked at ${params.area}. Checking 0-50 km verified garages.`,
+                  detail: `Locked at ${params.area}. Checking verified garages within ${SOS_DISPATCH_RADIUS_KM} km.`,
                   actorUserId: params.userId,
                 },
                 {
                   status: SosStatus.FAILED_NO_GARAGE,
                   label: 'No Garage Available',
-                  detail: `No SOS-enabled garage available within 50 km. A ₹${payment.amountInr} refund may be requested.`,
+                  detail: `No online garage available within ${SOS_DISPATCH_RADIUS_KM} km. A ₹${payment.amountInr} refund may be requested.`,
                 },
               ],
             },
@@ -185,6 +225,12 @@ export class SosDispatchService {
         sosId: failed.id,
         refundAmountInr: payment.amountInr,
       });
+      await this.notifyRider(
+        params.userId,
+        `No garage available (${failed.code})`,
+        'Your SOS fee remains paid. Retry this request later or submit a refund request.',
+        { sosId: failed.id }
+      );
       return failed;
     }
 
@@ -192,7 +238,7 @@ export class SosDispatchService {
     const quote = computeAuthoritativeSosPricing(routeInfo.distanceKm, {
       riderSosFeeInr: payment.amountInr,
     });
-    const offerExpiresAt = new Date(Date.now() + 30_000);
+    const offerExpiresAt = new Date(Date.now() + SOS_GARAGE_RESPONSE_WINDOW_MS);
 
     const createdSos = await this.prisma.$transaction(async (tx) => {
       const sos = await tx.sosRequest.create({
@@ -237,7 +283,7 @@ export class SosDispatchService {
             create: {
               status: SosStatus.OFFERED,
               label: `Offered to ${firstCandidate.name}`,
-              detail: `${quote.roadDistanceKm} km away · 30s acceptance window`,
+              detail: `${quote.roadDistanceKm} km away · 60s acceptance window`,
               actorUserId: params.userId,
             },
           },
@@ -248,10 +294,10 @@ export class SosDispatchService {
       return sos;
     });
 
-    // Schedule authoritative 30-second BullMQ timeout
+    // Schedule the authoritative 60-second response window.
     await scheduleSosAttemptTimeout(
       { sosRequestId: createdSos.id, garageBranchId: firstCandidate.id, attemptOrder: 1 },
-      30_000
+      SOS_GARAGE_RESPONSE_WINDOW_MS
     );
 
     socketGateway.emitToGarage(firstCandidate.id, 'sos:offer', {
@@ -266,6 +312,234 @@ export class SosDispatchService {
     socketGateway.emitToRole('ADMIN', 'sos:created', { sosId: createdSos.id, code: createdSos.code });
 
     return createdSos;
+  }
+
+  async retrySos(params: {
+    sosRequestId: string;
+    userId: string;
+    location?: { lat: number; lng: number; area?: string; address?: string; gpsAccuracyMeters?: number };
+  }) {
+    const sos = await this.prisma.sosRequest.findUnique({
+      where: { id: params.sosRequestId },
+      include: {
+        rider: { include: { user: true } },
+        vehicle: { include: { brand: true } },
+        sosRefund: { include: { refund: true } },
+      },
+    });
+    if (!sos || sos.rider.userId !== params.userId) {
+      throw new AppError(404, 'SOS_NOT_FOUND', 'SOS request not found.');
+    }
+    if (sos.status !== SosStatus.FAILED_NO_GARAGE) {
+      throw new AppError(409, 'SOS_NOT_RETRYABLE', 'Only an SOS with no accepting garage can be retried.');
+    }
+    if (
+      sos.sosRefund &&
+      (sos.sosRefund.status === RefundStatus.INITIATED ||
+        sos.sosRefund.status === RefundStatus.APPROVED ||
+        sos.sosRefund.status === RefundStatus.PROCESSED)
+    ) {
+      throw new AppError(409, 'SOS_REFUND_IN_PROGRESS', 'This SOS has a refund request in progress or completed.');
+    }
+
+    const payment = await this.prisma.payment.findFirst({
+      where: {
+        userId: params.userId,
+        purpose: PaymentPurpose.SOS_FEE,
+        referenceId: sos.idempotencyKey,
+        status: PaymentStatus.CAPTURED,
+      },
+      select: { id: true, amountInr: true },
+    });
+    if (!payment || !sos.bikeSosFeePaid) {
+      throw new AppError(409, 'SOS_FEE_NOT_PAID', 'A captured SOS fee is required to retry this request.');
+    }
+
+    const location = {
+      lat: params.location?.lat ?? sos.lat,
+      lng: params.location?.lng ?? sos.lng,
+      area: params.location?.area ?? sos.area,
+      address: params.location?.address ?? sos.address,
+      gpsAccuracyMeters: params.location?.gpsAccuracyMeters ?? sos.gpsAccuracyMeters,
+    };
+    const candidates = await this.findEligibleGarages(location.lat, location.lng, sos.vehicle.brand.name);
+    if (candidates.length === 0) {
+      await this.prisma.$transaction(async (tx) => {
+        const claimed = await tx.sosRequest.updateMany({
+          where: { id: sos.id, status: SosStatus.FAILED_NO_GARAGE },
+          data: location,
+        });
+        if (claimed.count !== 1) {
+          throw new AppError(409, 'SOS_RETRY_IN_PROGRESS', 'This SOS retry has already started.');
+        }
+
+        await tx.sosStatusHistory.create({
+          data: {
+            sosRequestId: sos.id,
+            status: SosStatus.FAILED_NO_GARAGE,
+            label: 'Retry Unavailable',
+            detail: `No online garage is currently available within ${SOS_DISPATCH_RADIUS_KM} km. Your existing ₹${payment.amountInr} SOS fee remains paid.`,
+            actorUserId: params.userId,
+          },
+        });
+        await tx.sosRefund.upsert({
+          where: { sosRequestId: sos.id },
+          update: {
+            eligibility: 'ELIGIBLE_NO_GARAGE_ACCEPTED',
+            amountInr: payment.amountInr,
+          },
+          create: {
+            sosRequestId: sos.id,
+            eligibility: 'ELIGIBLE_NO_GARAGE_ACCEPTED',
+            amountInr: payment.amountInr,
+            status: RefundStatus.NONE,
+          },
+        });
+      });
+
+      const notification = await this.prisma.notification.create({
+        data: {
+          userId: params.userId,
+          targetRole: 'RIDER',
+          title: `No garage available (${sos.code})`,
+          message: 'Your SOS fee remains paid. Retry this request later or submit a refund request.',
+          type: 'sos',
+        },
+      });
+      await dispatchPushNotification(this.prisma, {
+        userId: params.userId,
+        notificationId: notification.id,
+        title: notification.title,
+        body: notification.message,
+        data: { sosId: sos.id },
+      });
+      return { status: SosStatus.FAILED_NO_GARAGE, sosRequestId: sos.id };
+    }
+
+    const firstCandidate = candidates[0];
+    const routeInfo = await getRoadDistanceAndEta(
+      location.lat,
+      location.lng,
+      firstCandidate.lat,
+      firstCandidate.lng
+    );
+    const quote = computeAuthoritativeSosPricing(routeInfo.distanceKm, {
+      riderSosFeeInr: payment.amountInr,
+    });
+    const attemptOrder = sos.attemptNumber + 1;
+    const expiresAt = new Date(Date.now() + SOS_GARAGE_RESPONSE_WINDOW_MS);
+
+    const offered = await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.sosRequest.updateMany({
+        where: { id: sos.id, status: SosStatus.FAILED_NO_GARAGE },
+        data: {
+          ...location,
+          status: SosStatus.OFFERED,
+          currentGarageId: firstCandidate.id,
+          attemptNumber: attemptOrder,
+          offerExpiresAt: expiresAt,
+          garageDistanceKm: quote.roadDistanceKm,
+          etaMinutes: routeInfo.etaMinutes,
+          garageBaseFeeInr: quote.garageBaseFeeInr,
+          extraKmFeeInr: quote.extraKmFeeInr,
+          totalGarageFeeInr: quote.totalGarageFeeInr,
+          bikeSosFeeInr: payment.amountInr,
+          bikeSosFeePaid: true,
+        },
+      });
+      if (claimed.count !== 1) {
+        throw new AppError(409, 'SOS_RETRY_IN_PROGRESS', 'This SOS retry has already started.');
+      }
+
+      await tx.sosDispatchQueue.upsert({
+        where: { sosRequestId: sos.id },
+        update: { orderedGarageIds: candidates.map((candidate) => candidate.id), currentIndex: 0 },
+        create: {
+          sosRequestId: sos.id,
+          orderedGarageIds: candidates.map((candidate) => candidate.id),
+          currentIndex: 0,
+        },
+      });
+
+      const existingAttempt = await tx.sosDispatchAttempt.findUnique({
+        where: { sosRequestId_garageBranchId: { sosRequestId: sos.id, garageBranchId: firstCandidate.id } },
+        select: { id: true },
+      });
+      const attemptData = {
+        attemptOrder,
+        distanceKm: quote.roadDistanceKm,
+        status: DispatchAttemptStatus.OFFERED,
+        offeredAt: new Date(),
+        expiresAt,
+        respondedAt: null,
+        reason: null,
+      };
+      if (existingAttempt) {
+        await tx.sosDispatchAttempt.update({ where: { id: existingAttempt.id }, data: attemptData });
+      } else {
+        await tx.sosDispatchAttempt.create({
+          data: {
+            sosRequestId: sos.id,
+            garageBranchId: firstCandidate.id,
+            ...attemptData,
+          },
+        });
+      }
+
+      await tx.sosStatusHistory.create({
+        data: {
+          sosRequestId: sos.id,
+          status: SosStatus.OFFERED,
+          label: `Retry offered to ${firstCandidate.name}`,
+          detail: `${quote.roadDistanceKm} km · Attempt #${attemptOrder} · Existing SOS fee remains paid`,
+          actorUserId: params.userId,
+        },
+      });
+
+      return { riderUserId: sos.rider.userId };
+    });
+
+    await scheduleSosAttemptTimeout(
+      { sosRequestId: sos.id, garageBranchId: firstCandidate.id, attemptOrder },
+      SOS_GARAGE_RESPONSE_WINDOW_MS
+    );
+    socketGateway.emitToGarage(firstCandidate.id, 'sos:offer', {
+      sosId: sos.id,
+      code: sos.code,
+      vehicle: `${sos.vehicle.brand.name} ${sos.vehicle.modelName}`,
+      area: location.area,
+      distanceKm: quote.roadDistanceKm,
+      totalGarageFeeInr: quote.totalGarageFeeInr,
+      expiresAt: expiresAt.toISOString(),
+    });
+    socketGateway.emitToUser(offered.riderUserId, 'sos:retry_offered', {
+      sosId: sos.id,
+      garageName: firstCandidate.name,
+      attemptNumber: attemptOrder,
+    });
+    const notification = await this.prisma.notification.create({
+      data: {
+        userId: offered.riderUserId,
+        targetRole: 'RIDER',
+        title: `SOS retry sent (${sos.code})`,
+        message: `Your already-paid request is now offered to ${firstCandidate.name}.`,
+        type: 'sos',
+      },
+    });
+    await dispatchPushNotification(this.prisma, {
+      userId: offered.riderUserId,
+      notificationId: notification.id,
+      title: notification.title,
+      body: notification.message,
+      data: { sosId: sos.id, garageId: firstCandidate.id },
+    });
+
+    return {
+      status: SosStatus.OFFERED,
+      sosRequestId: sos.id,
+      garageName: firstCandidate.name,
+      attemptNumber: attemptOrder,
+    };
   }
 
   /**
@@ -287,7 +561,7 @@ export class SosDispatchService {
       }
 
       if (sos.offerExpiresAt && sos.offerExpiresAt < new Date()) {
-        throw new AppError(409, 'SOS_WINDOW_ELAPSED', 'The 30-second acceptance window has elapsed.');
+        throw new AppError(409, 'SOS_WINDOW_ELAPSED', 'The 60-second acceptance window has elapsed.');
       }
 
       const garage = await tx.garageBranch.findUnique({ where: { id: params.garageBranchId } });
@@ -419,7 +693,7 @@ export class SosDispatchService {
         data: {
           status: params.outcome === 'REJECTED' ? DispatchAttemptStatus.REJECTED : DispatchAttemptStatus.TIMED_OUT,
           respondedAt: new Date(),
-          reason: params.reason || (params.outcome === 'TIMED_OUT' ? '30s acceptance window elapsed' : 'Declined'),
+          reason: params.reason || (params.outcome === 'TIMED_OUT' ? '60s acceptance window elapsed' : 'Declined'),
         },
       });
 
@@ -459,8 +733,13 @@ export class SosDispatchService {
 
         const refundAmountInr = sos.bikeSosFeeInr;
 
-        await tx.sosRefund.create({
-          data: {
+        await tx.sosRefund.upsert({
+          where: { sosRequestId: sos.id },
+          update: {
+            eligibility: 'ELIGIBLE_NO_GARAGE_ACCEPTED',
+            amountInr: refundAmountInr,
+          },
+          create: {
             sosRequestId: sos.id,
             eligibility: 'ELIGIBLE_NO_GARAGE_ACCEPTED',
             amountInr: refundAmountInr,
@@ -484,7 +763,7 @@ export class SosDispatchService {
       const routeInfo = await getRoadDistanceAndEta(sos.lat, sos.lng, nextGarage.lat, nextGarage.lng);
       const quote = computeAuthoritativeSosPricing(routeInfo.distanceKm);
       const nextAttemptOrder = sos.attemptNumber + 1;
-      const offerExpiresAt = new Date(Date.now() + 30_000);
+      const offerExpiresAt = new Date(Date.now() + SOS_GARAGE_RESPONSE_WINDOW_MS);
 
       await tx.sosRequest.update({
         where: { id: sos.id },
@@ -547,7 +826,7 @@ export class SosDispatchService {
           garageBranchId: nextAction.nextGarage.id,
           attemptOrder: nextAction.nextAttemptOrder,
         },
-        30_000
+        SOS_GARAGE_RESPONSE_WINDOW_MS
       );
       socketGateway.emitToGarage(nextAction.nextGarage.id, 'sos:offer', {
         sosId: nextAction.sos.id,
@@ -561,11 +840,29 @@ export class SosDispatchService {
         attemptNumber: nextAction.nextAttemptOrder,
         garageName: nextAction.nextGarage.name,
       });
+      const rider = await this.prisma.riderProfile.findUnique({
+        where: { id: nextAction.sos.riderId },
+        select: { userId: true },
+      });
+      if (rider) {
+        await this.notifyRider(
+          rider.userId,
+          `SOS sent to another garage (${nextAction.sos.code})`,
+          `The previous garage did not accept. Your existing paid request is now offered to ${nextAction.nextGarage.name}.`,
+          { sosId: nextAction.sos.id, garageId: nextAction.nextGarage.id }
+        );
+      }
     } else if (nextAction.kind === 'FAILED' && nextAction.riderUserId) {
       socketGateway.emitToUser(nextAction.riderUserId, 'sos:failed', {
         sosId: nextAction.sos.id,
         refundAmountInr: nextAction.refundAmountInr,
       });
+      await this.notifyRider(
+        nextAction.riderUserId,
+        `No garage accepted (${nextAction.sos.code})`,
+        `No garage accepted your request. Your ₹${nextAction.refundAmountInr} SOS fee remains paid; retry or request a refund.`,
+        { sosId: nextAction.sos.id }
+      );
     }
 
     return nextAction;

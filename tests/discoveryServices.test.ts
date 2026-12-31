@@ -76,4 +76,60 @@ describe('discovery service catalog', () => {
     expect(typeof response.body.data.outlets[0].isOpenNow).toBe('boolean');
     expect(response.body.data.outlets[0].operatingHours).toBe('09:00 - 17:00');
   });
+
+  it('filters paused garages from online-only discovery results', async () => {
+    const app = createBackendApp({
+      garageBranch: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id: '11111111-1111-4111-8111-111111111111',
+            name: 'Online Garage',
+            area: 'Madhapur',
+            address: 'Madhapur, Hyderabad',
+            phone: '+919000000000',
+            lat: 17.4486,
+            lng: 78.3908,
+            ratingAvg: 4.5,
+            reviewCount: 0,
+            sosEnabled: true,
+            temporaryPause: false,
+            isCallOnly: false,
+            brandCompatibility: [],
+            capacities: [],
+            workingHours: [],
+            holidays: [],
+            services: [],
+          },
+          {
+            id: '22222222-2222-4222-8222-222222222222',
+            name: 'Paused Garage',
+            area: 'Madhapur',
+            address: 'Madhapur, Hyderabad',
+            phone: '+919000000001',
+            lat: 17.4487,
+            lng: 78.3909,
+            ratingAvg: 4.5,
+            reviewCount: 0,
+            sosEnabled: true,
+            temporaryPause: true,
+            isCallOnly: false,
+            brandCompatibility: [],
+            capacities: [],
+            workingHours: [],
+            holidays: [],
+            services: [],
+          },
+        ]),
+      },
+      showroomBranch: { findMany: vi.fn().mockResolvedValue([]) },
+    } as unknown as PrismaClient);
+
+    const online = await request(app).get(
+      '/api/v1/discovery/outlets?lat=17.4486&lng=78.3908&radiusKm=20&onlineOnly=true'
+    );
+    expect(online.status).toBe(200);
+    expect(online.body.data.outlets.map((outlet: { name: string }) => outlet.name)).toEqual([
+      'Online Garage',
+    ]);
+  });
 });

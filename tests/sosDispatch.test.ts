@@ -119,6 +119,23 @@ describe('Authoritative SOS Pricing & Atomic Single-Winner Dispatch', () => {
           sosRefunds.push(data);
           return data;
         },
+        upsert: async ({
+          where,
+          create,
+          update,
+        }: {
+          where: { sosRequestId: string };
+          create: Record<string, unknown>;
+          update: Record<string, unknown>;
+        }) => {
+          const existing = sosRefunds.find((refund) => refund.sosRequestId === where.sosRequestId);
+          if (existing) {
+            Object.assign(existing, update);
+            return existing;
+          }
+          sosRefunds.push(create);
+          return create;
+        },
       },
       payment: {
         findFirst: async () => ({ id: 'payment-sos-1' }),

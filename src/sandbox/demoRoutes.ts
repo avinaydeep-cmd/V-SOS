@@ -611,7 +611,7 @@ export function createDemoSandboxRouter(): Router {
       currentGarageId: first.outlet.id,
       rejectedGarageIds: [],
       attemptNumber: 1,
-      countdownSeconds: 30,
+      countdownSeconds: 60,
       garageDistanceKm: first.dist,
       etaMinutes: Math.max(4, Math.round(first.dist * 3.2)),
       bikeSosFee: 50,
@@ -680,11 +680,15 @@ export function createDemoSandboxRouter(): Router {
     const sos = db.sosRequests.find((item) => item.id === refund.sosRequestId);
     const eligibleReason =
       refund.eligibility === 'Eligible — No Garage Accepted' ||
-      refund.eligibility === 'Eligible — Unable to Service On-Site';
+      refund.eligibility === 'Eligible — Unable to Service On-Site' ||
+      refund.eligibility === 'Eligible — Rider Cancelled Before Acceptance';
     const eligibleSos =
       !sos ||
       (sos.bikeSosFeePaid &&
-        (sos.status === 'failed_no_garage' || sos.status === 'unable_to_service'));
+        (sos.status === 'failed_no_garage' ||
+          sos.status === 'unable_to_service' ||
+          (sos.status === 'cancelled' &&
+            refund.eligibility === 'Eligible — Rider Cancelled Before Acceptance')));
     if (!eligibleReason || !eligibleSos || refund.amount <= 0) {
       res.status(409).json({ error: 'This SOS request is not eligible for a refund.' });
       return;
@@ -740,6 +744,33 @@ export function createDemoSandboxRouter(): Router {
 
   router.patch('/ecosystem/sos/:id/status', requireDemoAuth, (req, res) => {
     const sos = db.sosRequests.find((s) => s.id === req.params.id);
+    if (sos && req.body?.action === 'cancel') {
+      if (sos.status !== 'searching' && sos.status !== 'offered') {
+        res.status(409).json({ error: 'An SOS can only be cancelled before a garage accepts it.' });
+        return;
+      }
+      sos.status = 'cancelled';
+      sos.currentGarageId = null;
+      if (sos.bikeSosFeePaid && !db.refunds.some((refund) => refund.sosRequestId === sos.id)) {
+        db.refunds.unshift({
+          id: `REF-${Math.floor(300 + Math.random() * 699)}`,
+          sosRequestId: sos.id,
+          riderId: sos.riderId,
+          riderName: sos.riderName,
+          amount: sos.bikeSosFee,
+          reason: 'The rider cancelled before a garage accepted the SOS request.',
+          eligibility: 'Eligible — Rider Cancelled Before Acceptance',
+          status: 'none',
+          paymentRef: '',
+          createdAt: nowDateTimeStr(),
+        });
+        sos.refundStatus = 'none';
+        sos.refundReason = 'Cancelled before a garage accepted.';
+      }
+      saveDatabase(db);
+      res.json({ ok: true, refundEligible: sos.bikeSosFeePaid });
+      return;
+    }
     if (sos && req.body?.status) {
       sos.status = req.body.status as SOSStatus;
       if (sos.status === 'unable_to_service' && !db.refunds.some((refund) => refund.sosRequestId === sos.id)) {

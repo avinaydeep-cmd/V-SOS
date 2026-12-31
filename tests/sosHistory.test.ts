@@ -11,14 +11,16 @@ const riderId = '22222222-2222-4222-8222-222222222222';
 describe('rider SOS history', () => {
   it('returns all of the authenticated rider’s SOS records, including terminal statuses', async () => {
     const records = [
-      { id: 'completed-sos', status: 'REPAIR_COMPLETED' },
-      { id: 'failed-sos', status: 'FAILED_NO_GARAGE' },
-      { id: 'cancelled-sos', status: 'CANCELLED' },
+      { id: 'completed-sos', status: 'REPAIR_COMPLETED', idempotencyKey: 'key-completed' },
+      { id: 'failed-sos', status: 'FAILED_NO_GARAGE', idempotencyKey: 'key-failed' },
+      { id: 'cancelled-sos', status: 'CANCELLED', idempotencyKey: 'key-cancelled' },
     ];
     const findMany = vi.fn().mockResolvedValue(records);
+    const findPayments = vi.fn().mockResolvedValue([]);
     const app = createBackendApp({
       riderProfile: { findUnique: vi.fn().mockResolvedValue({ id: riderId }) },
       sosRequest: { findMany },
+      payment: { findMany: findPayments },
     } as unknown as PrismaClient);
     const token = signAccessToken({
       sub: userId,
@@ -35,7 +37,16 @@ describe('rider SOS history', () => {
       .set('Authorization', `Bearer ${token}`);
 
     expect(response.status).toBe(200);
-    expect(response.body.data.sosRequests).toEqual(records);
+    expect(response.body.data.sosRequests).toEqual(
+      records.map((record) => ({ ...record, sosFeePayment: null }))
+    );
+    expect(findPayments).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          referenceId: { in: records.map((record) => record.idempotencyKey) },
+        }),
+      })
+    );
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { riderId },

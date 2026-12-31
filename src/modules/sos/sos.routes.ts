@@ -1,9 +1,10 @@
-import { PrismaClient, SosStatus } from '@prisma/client';
+import { PaymentPurpose, PrismaClient, RefundStatus, SosStatus } from '@prisma/client';
 import { Router } from 'express';
 import { z } from 'zod';
 import { AuthedRequest, requireAuth, requireRole } from '../../common/auth.middleware';
 import { AppError, asyncHandler } from '../../common/errors';
 import { validateRequest } from '../../common/validate';
+import { cancelSosAttemptTimeout } from '../../queues/sosDispatch.queue';
 import { computeAuthoritativeSosPricing } from './pricing.service';
 import { SosDispatchService } from './sos.service';
 
@@ -27,6 +28,46 @@ const RateSosSchema = z.object({
   score: z.number().int().min(1).max(5),
   comment: z.string().max(400).optional(),
 });
+
+const RetrySosSchema = z
+  .object({
+    lat: z.number().min(-90).max(90).optional(),
+    lng: z.number().min(-180).max(180).optional(),
+    area: z.string().min(2).max(80).optional(),
+    address: z.string().min(4).max(240).optional(),
+    gpsAccuracyMeters: z.number().int().min(1).max(2000).optional(),
+  })
+  .refine((value) => (value.lat === undefined) === (value.lng === undefined), {
+    message: 'lat and lng must be provided together.',
+  });
+
+async function attachSosPayments<T extends { idempotencyKey: string }>(
+  prisma: PrismaClient,
+  userId: string,
+  sosRequests: T[]
+) {
+  if (sosRequests.length === 0) return sosRequests;
+  const payments = await prisma.payment.findMany({
+    where: {
+      userId,
+      purpose: PaymentPurpose.SOS_FEE,
+      referenceId: { in: sosRequests.map((sos) => sos.idempotencyKey) },
+    },
+    select: {
+      referenceId: true,
+      amountInr: true,
+      status: true,
+      razorpayOrderId: true,
+      razorpayPaymentId: true,
+      createdAt: true,
+    },
+  });
+  const byReference = new Map(payments.map((payment) => [payment.referenceId, payment]));
+  return sosRequests.map((sos) => ({
+    ...sos,
+    sosFeePayment: byReference.get(sos.idempotencyKey) || null,
+  }));
+}
 
 export function createSosRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -93,7 +134,10 @@ export function createSosRouter(prisma: PrismaClient): Router {
         },
         orderBy: { createdAt: 'desc' },
       });
-      res.json({ success: true, data: { sosRequests: active } });
+      const sosRequests = auth.role === 'RIDER'
+        ? await attachSosPayments(prisma, auth.sub, active)
+        : active;
+      res.json({ success: true, data: { sosRequests } });
     })
   );
 
@@ -125,7 +169,7 @@ export function createSosRouter(prisma: PrismaClient): Router {
         orderBy: { createdAt: 'desc' },
       });
 
-      res.json({ success: true, data: { sosRequests } });
+      res.json({ success: true, data: { sosRequests: await attachSosPayments(prisma, req.auth!.sub, sosRequests) } });
     })
   );
 
@@ -156,7 +200,34 @@ export function createSosRouter(prisma: PrismaClient): Router {
         throw new AppError(403, 'FORBIDDEN_SOS_VIEW', 'You are not authorized to view this SOS.');
       }
 
-      res.json({ success: true, data: { sos } });
+      const sosWithPayment = isOwner
+        ? (await attachSosPayments(prisma, auth.sub, [sos]))[0]
+        : sos;
+      res.json({ success: true, data: { sos: sosWithPayment } });
+    })
+  );
+
+  router.post(
+    '/:id/retry',
+    requireAuth,
+    requireRole('RIDER'),
+    validateRequest({ body: RetrySosSchema }),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const sosRequestId = z.string().uuid().parse(req.params.id);
+      const result = await sosService.retrySos({
+        sosRequestId,
+        userId: req.auth!.sub,
+        location: req.body.lat === undefined
+          ? undefined
+          : {
+              lat: req.body.lat,
+              lng: req.body.lng,
+              area: req.body.area,
+              address: req.body.address,
+              gpsAccuracyMeters: req.body.gpsAccuracyMeters,
+            },
+      });
+      res.json({ success: true, data: result });
     })
   );
 
@@ -168,17 +239,46 @@ export function createSosRouter(prisma: PrismaClient): Router {
     asyncHandler(async (req: AuthedRequest, res) => {
       const sos = await prisma.sosRequest.findUnique({
         where: { id: req.params.id },
-        include: { rider: true },
+        include: { rider: true, assignment: true },
       });
       if (!sos) throw new AppError(404, 'SOS_NOT_FOUND', 'SOS not found.');
       if (req.auth!.role !== 'ADMIN' && sos.rider.userId !== req.auth!.sub) {
         throw new AppError(403, 'FORBIDDEN', 'You can only cancel your own SOS request.');
       }
+      if (
+        sos.assignment ||
+        (sos.status !== SosStatus.SEARCHING && sos.status !== SosStatus.OFFERED)
+      ) {
+        throw new AppError(
+          409,
+          'SOS_NOT_CANCELLABLE',
+          'An SOS can only be cancelled before a garage accepts it. Contact the assigned garage if it has already accepted.'
+        );
+      }
 
       await prisma.$transaction(async (tx) => {
-        await tx.sosRequest.update({
-          where: { id: sos.id },
-          data: { status: SosStatus.CANCELLED, offerExpiresAt: null },
+        const claimed = await tx.sosRequest.updateMany({
+          where: {
+            id: sos.id,
+            status: { in: [SosStatus.SEARCHING, SosStatus.OFFERED] },
+            currentGarageId: sos.currentGarageId,
+          },
+          data: {
+            status: SosStatus.CANCELLED,
+            currentGarageId: null,
+            offerExpiresAt: null,
+          },
+        });
+        if (claimed.count !== 1) {
+          throw new AppError(409, 'SOS_NOT_CANCELLABLE', 'The SOS status changed before cancellation could complete.');
+        }
+        await tx.sosDispatchAttempt.updateMany({
+          where: { sosRequestId: sos.id, status: 'OFFERED' },
+          data: {
+            status: 'CANCELLED',
+            respondedAt: new Date(),
+            reason: req.body.reason,
+          },
         });
         await tx.sosCancellation.create({
           data: { sosRequestId: sos.id, cancelledByRole: req.auth!.role, reason: req.body.reason },
@@ -192,9 +292,27 @@ export function createSosRouter(prisma: PrismaClient): Router {
             actorUserId: req.auth!.sub,
           },
         });
+        if (sos.bikeSosFeePaid) {
+          await tx.sosRefund.upsert({
+            where: { sosRequestId: sos.id },
+            update: {
+              eligibility: 'ELIGIBLE_RIDER_CANCELLED_PRE_ACCEPTANCE',
+              amountInr: sos.bikeSosFeeInr,
+            },
+            create: {
+              sosRequestId: sos.id,
+              eligibility: 'ELIGIBLE_RIDER_CANCELLED_PRE_ACCEPTANCE',
+              amountInr: sos.bikeSosFeeInr,
+              status: RefundStatus.NONE,
+            },
+          });
+        }
       });
+      if (sos.status === SosStatus.OFFERED && sos.attemptNumber > 0) {
+        await cancelSosAttemptTimeout(sos.id, sos.attemptNumber);
+      }
 
-      res.json({ success: true, data: { cancelled: true } });
+      res.json({ success: true, data: { cancelled: true, refundEligible: sos.bikeSosFeePaid } });
     })
   );
 

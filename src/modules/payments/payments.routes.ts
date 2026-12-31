@@ -273,18 +273,38 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
         const activeSos = await prisma.sosRequest.findFirst({
           where: {
             riderId: rider.id,
-            status: {
-              notIn: [
-                SosStatus.REPAIR_COMPLETED,
-                SosStatus.UNABLE_TO_SERVICE,
-                SosStatus.FAILED_NO_GARAGE,
-                SosStatus.CANCELLED,
-              ],
-            },
+            OR: [
+              {
+                status: {
+                  notIn: [
+                    SosStatus.REPAIR_COMPLETED,
+                    SosStatus.UNABLE_TO_SERVICE,
+                    SosStatus.FAILED_NO_GARAGE,
+                    SosStatus.CANCELLED,
+                  ],
+                },
+              },
+              {
+                status: {
+                  in: [SosStatus.FAILED_NO_GARAGE, SosStatus.UNABLE_TO_SERVICE, SosStatus.CANCELLED],
+                },
+                bikeSosFeePaid: true,
+                OR: [
+                  { sosRefund: { is: { status: { not: RefundStatus.PROCESSED } } } },
+                  { sosRefund: { is: null } },
+                ],
+              },
+            ],
           },
-          select: { id: true },
+          select: { id: true, code: true },
         });
-        if (activeSos) throw new AppError(409, 'ACTIVE_SOS_EXISTS', 'An active SOS request is already in progress.');
+        if (activeSos) {
+          throw new AppError(
+            409,
+            'ACTIVE_SOS_EXISTS',
+            `SOS ${activeSos.code} already has an active paid request. Retry it or resolve its refund before paying again.`
+          );
+        }
       }
 
       // Compute authoritative amount strictly on backend

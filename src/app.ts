@@ -4,6 +4,7 @@ import express, { Express, Request } from 'express';
 import helmet from 'helmet';
 import swaggerUi from 'swagger-ui-express';
 import { errorHandlerMiddleware } from './common/errors';
+import { isLoopbackWebOrigin } from './common/cors';
 import { generalApiLimiter } from './common/rateLimit.middleware';
 import { env } from './config/env';
 import { createAdminRouter } from './modules/admin/admin.routes';
@@ -52,8 +53,7 @@ export function createBackendApp(prisma: PrismaClient): Express {
         }
         if (
           configuredOrigins.includes(origin) ||
-          origin.startsWith('http://localhost') ||
-          origin.startsWith('https://localhost') ||
+          isLoopbackWebOrigin(origin) ||
           origin.startsWith('capacitor://')
         ) {
           cb(null, true);

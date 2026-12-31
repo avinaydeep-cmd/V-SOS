@@ -89,6 +89,49 @@ describe('SOS payment checkout and verification', () => {
     );
   });
 
+  it('blocks another SOS fee while a paid no-garage request has an unresolved refund', async () => {
+    const findActiveSos = vi.fn().mockResolvedValue({ id: 'sos-1', code: 'SOS-90001' });
+    const createPayment = vi.fn();
+    const app = createBackendApp({
+      payment: {
+        findUnique: vi.fn().mockResolvedValue(null),
+        create: createPayment,
+      },
+      riderProfile: { findUnique: vi.fn().mockResolvedValue({ id: 'rider-profile-1' }) },
+      sosRequest: { findFirst: findActiveSos },
+    } as unknown as PrismaClient);
+
+    const response = await request(app)
+      .post('/api/v1/payments/orders')
+      .set('Authorization', `Bearer ${tokenFor()}`)
+      .send({
+        purpose: 'SOS_FEE',
+        referenceId: idempotencyKey,
+        idempotencyKey: `sos-fee-${idempotencyKey}`,
+      });
+
+    expect(response.status).toBe(409);
+    expect(response.body.error.code).toBe('ACTIVE_SOS_EXISTS');
+    expect(findActiveSos).toHaveBeenCalledOnce();
+    expect(findActiveSos).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          OR: expect.arrayContaining([
+            expect.objectContaining({
+              status: {
+                in: expect.arrayContaining(['CANCELLED']),
+              },
+              bikeSosFeePaid: true,
+              OR: expect.arrayContaining([{ sosRefund: { is: null } }]),
+            }),
+          ]),
+        }),
+      })
+    );
+    expect(createPayment).not.toHaveBeenCalled();
+    expect(paymentGateway.createRazorpayOrder).not.toHaveBeenCalled();
+  });
+
   it('captures an SOS fee without Razorpay in payment test mode, including production deployments', async () => {
     env.PAYMENT_TEST_MODE = 'true';
     env.NODE_ENV = 'production';
